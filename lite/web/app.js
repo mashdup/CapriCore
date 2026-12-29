@@ -206,6 +206,15 @@ function scrollToBottom() {
   els.transcript.scrollTop = els.transcript.scrollHeight;
 }
 
+/** Re-pins to the bottom after async layout (fonts, markdown, images) settles. */
+function keepAtBottom() {
+  scrollToBottom();
+  requestAnimationFrame(() => {
+    scrollToBottom();
+    requestAnimationFrame(scrollToBottom);
+  });
+}
+
 function formatTime(ms) {
   try {
     return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -294,6 +303,7 @@ function addBubble(role, text = '', { time, messageId, attachments } = {}) {
         img.className = 'att-thumb';
         img.src = attachment.dataUrl;
         img.alt = attachment.name ?? 'image';
+        img.addEventListener('load', () => scrollToBottom());
         box.append(img);
       } else {
         const chip = document.createElement('span');
@@ -361,6 +371,7 @@ function renderHistory(messages) {
     });
   });
   if (!visible.length) renderWelcome();
+  keepAtBottom();
 }
 
 function clearWelcome() {
@@ -678,7 +689,7 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
     updateLastAssistantActions();
     if (finalText && state.ttsOn) speak(finalText);
     await refreshSessions().catch(() => {});
-    scrollToBottom();
+    keepAtBottom();
   } catch (error) {
     typing.remove();
     setThinking(false);

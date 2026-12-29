@@ -307,10 +307,17 @@ select:focus {
 .transcript {
   flex: 1;
   overflow-y: auto;
-  padding: 18px 16px;
+  padding: 18px 16px 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+/* Flex scroll containers often drop padding-bottom from the scrollable area;
+   a real spacer item keeps breathing room under the last message. */
+.transcript::after {
+  content: '';
+  flex: 0 0 18px;
+  min-height: 18px;
 }
 
 .msg {
