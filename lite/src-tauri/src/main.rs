@@ -1,7 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs;
-use std::net::{SocketAddr, TcpStream};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,7 +53,7 @@ fn lite_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn start_core(port: u16) -> Option<Child> {
+fn start_core(port: u16, capture: Option<(String, String)>) -> Option<Child> {
     if port_open(port) {
         // A core is already running on this port; do not own it.
         return None;
@@ -64,7 +65,8 @@ fn start_core(port: u16) -> Option<Child> {
         return None;
     }
     let node = std::env::var("CAPRI_LITE_NODE").unwrap_or_else(|_| "node".to_string());
-    let child = Command::new(node)
+    let mut command = Command::new(node);
+    command
         .arg(&entry)
         .current_dir(&root)
         .env("CAPRI_LITE_PORT", port.to_string())
@@ -73,7 +75,13 @@ fn start_core(port: u16) -> Option<Child> {
             "CAPRI_LITE_SHELL_BIN",
             std::env::current_exe().unwrap_or_default(),
         )
-        .stdin(Stdio::piped())
+        .stdin(Stdio::piped());
+    if let Some((url, token)) = capture {
+        command
+            .env("CAPRI_LITE_CAPTURE_URL", url)
+            .env("CAPRI_LITE_CAPTURE_TOKEN", token);
+    }
+    let child = command
         .spawn()
         .map_err(|error| eprintln!("Failed to launch Node core: {error}"))
         .ok();
@@ -161,6 +169,118 @@ fn restore_capri_windows(handles: &[windows::Win32::Foundation::HWND]) {
             let _ = ShowWindow(*hwnd, SW_SHOW);
         }
     }
+}
+
+/// Captures the screen while excluding Capri's own windows from the capture.
+/// Prefers Windows capture affinity (no visible flash); falls back to hide/show.
+fn capture_with_exclusion(app: &AppHandle) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+        };
+        let mut handles = Vec::new();
+        for label in ["main", "pet"] {
+            if let Some(window) = app.get_webview_window(label) {
+                if let Ok(hwnd) = window.hwnd() {
+                    handles.push(hwnd);
+                }
+            }
+        }
+        let mut excluded = Vec::new();
+        for hwnd in &handles {
+            unsafe {
+                if SetWindowDisplayAffinity(*hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() {
+                    excluded.push(*hwnd);
+                }
+            }
+        }
+        let hidden = if excluded.is_empty() {
+            hide_capri_windows()
+        } else {
+            Vec::new()
+        };
+        if !excluded.is_empty() || !hidden.is_empty() {
+            thread::sleep(Duration::from_millis(120));
+        }
+        let result = capture_screen_jpeg(1280).map(|(bytes, _, _)| bytes);
+        for hwnd in &excluded {
+            unsafe {
+                let _ = SetWindowDisplayAffinity(*hwnd, WDA_NONE);
+            }
+        }
+        restore_capri_windows(&hidden);
+        return result;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        capture_screen_jpeg(1280).map(|(bytes, _, _)| bytes)
+    }
+}
+
+fn capture_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}{:x}", std::process::id(), nanos)
+}
+
+fn handle_capture_connection(mut stream: TcpStream, app: &AppHandle, token: &str) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let mut buffer = [0u8; 4096];
+    let read = stream.read(&mut buffer).unwrap_or(0);
+    let request = String::from_utf8_lossy(&buffer[..read]);
+    let authorized = request.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("x-capri-capture-token:")
+            && line.split(':').nth(1).map(str::trim) == Some(token)
+    });
+    if !authorized {
+        let _ = stream.write_all(
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+        return;
+    }
+    match capture_with_exclusion(app) {
+        Ok(bytes) => {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&bytes);
+        }
+        Err(error) => {
+            let body = error.as_bytes();
+            let header = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    }
+    let _ = stream.flush();
+}
+
+fn start_capture_server(app: AppHandle) -> Option<(String, String)> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let token = capture_token();
+    let server_token = token.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let app = app.clone();
+            let token = server_token.clone();
+            thread::spawn(move || handle_capture_connection(stream, &app, &token));
+        }
+    });
+    Some((format!("http://127.0.0.1:{port}/capture"), token))
 }
 
 fn state_file(app: &AppHandle) -> Option<PathBuf> {
@@ -341,7 +461,8 @@ fn main() {
             open_external
         ])
         .setup(move |app| {
-            let child = start_core(port);
+            let capture = start_capture_server(app.handle().clone());
+            let child = start_core(port, capture);
             app.manage(CoreProcess(Mutex::new(child)));
 
             let saved = read_state(app.handle());

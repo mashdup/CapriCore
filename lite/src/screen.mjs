@@ -17,7 +17,39 @@ export async function captureScreen({
   platform = process.platform,
   exec = run,
   shellBin = process.env.CAPRI_LITE_SHELL_BIN,
+  captureUrl = process.env.CAPRI_LITE_CAPTURE_URL,
+  captureToken = process.env.CAPRI_LITE_CAPTURE_TOKEN,
+  fetchImpl = fetch,
 } = {}) {
+  // Preferred: capture inside the running desktop app (toggles capture affinity so
+  // Capri's windows are excluded without hiding/flashing them).
+  if (captureUrl) {
+    try {
+      const response = await fetchImpl(captureUrl, {
+        method: 'GET',
+        headers: captureToken ? { 'x-capri-capture-token': captureToken } : {},
+        signal: AbortSignal.timeout(15000),
+      });
+      if (response.ok) {
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length) {
+          const mime =
+            (response.headers.get('content-type') ?? 'image/jpeg').split(';')[0].trim() ||
+            'image/jpeg';
+          return {
+            dataUrl: `data:${mime};base64,${buffer.toString('base64')}`,
+            width: null,
+            height: null,
+            mime,
+            source: 'screen',
+          };
+        }
+      }
+    } catch {
+      // Fall back to the shell binary or platform capture tools.
+    }
+  }
+
   if (shellBin && existsSync(shellBin)) {
     const dir = mkdtempSync(path.join(tmpdir(), 'capri-screen-'));
     const file = path.join(dir, 'screen.jpg');

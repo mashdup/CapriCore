@@ -162,9 +162,12 @@ the active style is injected into every system prompt.
   Capri decides to use when the conversation calls for it (e.g. the owner asks what's on
   their screen). Capture is native: the desktop shell binary (`--capture-screen`) hides
   Capri's own windows (chat + character) first, grabs the primary monitor as JPEG on
-  Windows, then restores the windows; `screencapture` / `grim` / `import` /
-  `gnome-screenshot` are fallbacks on macOS/Linux. The screenshot is injected as an
-  `image_url` vision input for the next model pass (never as base64 tool text).
+  Windows using capture affinity (their content is excluded from the capture **without
+  hiding them on screen** — no flicker; hide/show is only a fallback on older Windows);
+  `screencapture` / `grim` / `import` / `gnome-screenshot` are fallbacks on macOS/Linux.
+  The screenshot is injected as an `image_url` vision input for the next model pass (never
+  as base64 tool text). Screen capture runs inside the app behind a token-protected
+  loopback endpoint (random port, passed to the core via env).
 - **Calculator & web search** — `calculator` evaluates expressions safely (no `eval`);
   `web_search` uses DuckDuckGo HTML with an Instant Answer API fallback.
 - **Settings → Tools** lists every tool with a checkbox; toggles persist to `tools.enabled`
