@@ -98,6 +98,7 @@ test('system prompt combines persona, style, memory, tools and mood guidance', (
     /WHAT YOU REMEMBER ABOUT THE OWNER \(dated\):\n- \[\d{4}-\d{2}-\d{2}\] The owner loves synthwave\./,
   );
   assert.match(prompt, /remember, recall/);
+  assert.match(prompt, /persist across restarts/);
   assert.match(prompt, /\[mood:happy\|playful\|curious/);
 });
 
