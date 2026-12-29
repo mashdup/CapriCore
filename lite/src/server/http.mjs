@@ -17,7 +17,11 @@ function buildToolsCatalog(config) {
     description: tool.description.split('.')[0] + '.',
     enabled: enabled.has(name),
     available: isToolAvailable(name, config),
-    gate: name.startsWith('file_') ? 'files' : null,
+    gate: name.startsWith('file_')
+      ? 'files'
+      : name === 'browse' || name.startsWith('browse_')
+        ? 'browser'
+        : null,
     caution: name === 'shell' ? 'Runs commands on this machine' : null,
   }));
 }

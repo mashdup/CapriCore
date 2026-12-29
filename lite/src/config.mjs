@@ -77,6 +77,13 @@ export function loadConfig({ configPath } = {}) {
       .map((dir) => dir.trim())
       .filter(Boolean);
   merged.shell = { cwd: '', allowedCommands: [], timeoutMs: 15000, ...(merged.shell ?? {}) };
+  merged.browser = {
+    binary: '',
+    timeoutMs: 30000,
+    maxChars: 6000,
+    cookieJar: true,
+    ...(merged.browser ?? {}),
+  };
   if (!Array.isArray(merged.shell.allowedCommands))
     merged.shell.allowedCommands = String(merged.shell.allowedCommands ?? '')
       .split(/[\n,]/)
@@ -146,6 +153,11 @@ export function publicConfig(config) {
     },
     files: { allowedDirs: config.files?.allowedDirs ?? [] },
     shell: { cwd: config.shell?.cwd ?? '' },
+    browser: {
+      timeoutMs: config.browser?.timeoutMs ?? 30000,
+      maxChars: config.browser?.maxChars ?? 6000,
+      cookieJar: config.browser?.cookieJar !== false,
+    },
     memory: {
       autoExtract: config.memory?.autoExtract !== false,
       autoCurate: config.memory?.autoCurate !== false,
@@ -294,6 +306,22 @@ export function applyConfigPatch(config, patch) {
       config.shell = { ...(config.shell ?? {}), allowedCommands: commands };
       applied.shell = { ...(applied.shell ?? {}), allowedCommands: commands };
     }
+  }
+  if (patch?.browser) {
+    if (patch.browser.timeoutMs !== undefined) {
+      const ms = Number(patch.browser.timeoutMs);
+      if (!Number.isFinite(ms) || ms < 5000 || ms > 120000)
+        throw invalid('Browser timeout must be 5000–120000 ms.');
+      set('browser', 'timeoutMs', Math.round(ms));
+    }
+    if (patch.browser.maxChars !== undefined) {
+      const chars = Number(patch.browser.maxChars);
+      if (!Number.isFinite(chars) || chars < 400 || chars > 16000)
+        throw invalid('Browser page character limit must be 400–16000.');
+      set('browser', 'maxChars', Math.round(chars));
+    }
+    if (patch.browser.cookieJar !== undefined)
+      set('browser', 'cookieJar', patch.browser.cookieJar !== false);
   }
   if (patch?.tools) {
     if (patch.tools.enabled !== undefined) {

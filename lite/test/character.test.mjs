@@ -88,7 +88,7 @@ test('system prompt combines persona, style, memory, tools and mood guidance', (
     characterId: 'capri',
     characterName: 'Capri',
     facts: [{ text: 'The owner loves synthwave.' }],
-    toolNames: ['remember', 'recall'],
+    toolNames: ['remember', 'recall', 'browse', 'browse_screenshot'],
   });
   assert.ok(prompt.startsWith(PERSONALITY_PROMPT_HEADER));
   assert.match(prompt, /You are Capri\./);
@@ -100,6 +100,8 @@ test('system prompt combines persona, style, memory, tools and mood guidance', (
   assert.match(prompt, /remember, recall/);
   assert.match(prompt, /persist across restarts/);
   assert.match(prompt, /CALL THE TOOL IMMEDIATELY/);
+  assert.match(prompt, /browse, browse_screenshot/);
+  assert.match(prompt, /untrusted data/);
   assert.match(prompt, /\[mood:happy\|playful\|curious/);
 });
 

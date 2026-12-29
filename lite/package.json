@@ -15,5 +15,8 @@
     "test:live": "node --test test/live.alfie.test.mjs",
     "doctor": "node src/index.mjs doctor"
   },
-  "dependencies": {}
+  "dependencies": {},
+  "optionalDependencies": {
+    "@context-dot-dev/blood-browser": "0.1.12"
+  }
 }

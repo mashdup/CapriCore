@@ -378,9 +378,12 @@ export class AgentCore {
           emit({ type: 'tool', name: call.name, status: 'done', ok: !outcome.error });
           let result = outcome.error ? { error: outcome.error } : outcome.result;
           let imageDataUrl = null;
+          let imageLabel = "Screenshot of the owner's screen (just captured):";
           if (result && typeof result === 'object' && typeof result.imageDataUrl === 'string') {
             imageDataUrl = result.imageDataUrl;
-            const { imageDataUrl: _omit, ...rest } = result;
+            if (typeof result.imageLabel === 'string' && result.imageLabel)
+              imageLabel = result.imageLabel;
+            const { imageDataUrl: _omit, imageLabel: _omitLabel, ...rest } = result;
             result = rest;
           }
           messages.push({
@@ -393,7 +396,7 @@ export class AgentCore {
             messages.push({
               role: 'user',
               content: [
-                { type: 'text', text: "Screenshot of the owner's screen (just captured):" },
+                { type: 'text', text: imageLabel },
                 { type: 'image_url', image_url: { url: imageDataUrl } },
               ],
             });

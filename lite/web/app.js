@@ -1416,7 +1416,12 @@ function renderSettings() {
     } else if (!tool.available) {
       const stateTag = document.createElement('span');
       stateTag.className = 'tool-state';
-      stateTag.textContent = tool.gate === 'files' ? 'needs folders' : 'unavailable';
+      stateTag.textContent =
+        tool.gate === 'files'
+          ? 'needs folders'
+          : tool.gate === 'browser'
+            ? 'needs Blood Browser'
+            : 'unavailable';
       row.append(stateTag);
     }
     list.append(row);
@@ -1425,7 +1430,7 @@ function renderSettings() {
   const toolsHint = document.createElement('p');
   toolsHint.className = 'hint';
   toolsHint.textContent =
-    'Toggles apply immediately after saving. The shell tool runs local commands on this machine; file tools need at least one allowed folder.';
+    'Toggles apply immediately after saving. The shell tool runs local commands on this machine; file tools need at least one allowed folder; browse tools need Blood Browser installed.';
   toolsSection.append(toolsHint);
 
   const rows = [

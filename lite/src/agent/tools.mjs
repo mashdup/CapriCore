@@ -12,6 +12,13 @@ import {
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { captureScreen } from '../screen.mjs';
+import {
+  browsePage,
+  browseScreenshot,
+  browseExtract,
+  browseEval,
+  isBrowserAvailable,
+} from '../browser.mjs';
 
 function stripHtml(text) {
   return text
@@ -353,6 +360,25 @@ function runShell(command, config, dataDir) {
   });
 }
 
+const URL_NAME_SPEC = {
+  type: 'string',
+  description: 'Page URL (http/https; bare hosts default to https).',
+  minLength: 4,
+  maxLength: 2048,
+};
+const WAIT_FOR_SPEC = {
+  type: 'string',
+  description: 'Optional CSS selector to wait for after loading (and after actions).',
+  maxLength: 200,
+};
+const BROWSE_ACTIONS_SPEC = {
+  type: 'array',
+  maxItems: 20,
+  description:
+    'Optional ordered page actions to perform before reading. Supported: click/hover/press/wait_for (selector or key string), type (with text), select (with value), scroll ({x,y,selector?}), delay_ms, evaluate. Examples: [{"click":"button"},{"type":"input","text":"Ada"},{"press":"Enter"},{"wait_for":"#result"},{"scroll":{"x":0,"y":600}},{"select":"#s","value":"m"}].',
+  items: { type: 'object' },
+};
+
 /** @type {Record<string, {description:string, parameters:object, execute:(args:object, ctx:object)=>Promise<any>|any}>} */
 export const TOOLS = {
   remember: {
@@ -521,6 +547,112 @@ export const TOOLS = {
       return { status: response.status, url: response.url, text: text.slice(0, 4000) };
     },
   },
+  browse: {
+    description:
+      'Open a web page in a headless browser (runs page JavaScript) and read it as Markdown. Use instead of http_get for modern/JS sites, reading articles, checking pages, or interacting first with actions (click, type, press, select, scroll, wait_for). Returns title, final URL, Markdown and links.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        url: URL_NAME_SPEC,
+        actions: BROWSE_ACTIONS_SPEC,
+        waitFor: WAIT_FOR_SPEC,
+        maxChars: {
+          type: 'integer',
+          description: 'Max Markdown characters to return (400-12000).',
+          minimum: 400,
+          maximum: 12000,
+        },
+      },
+      required: ['url'],
+    },
+    async execute(args, { config }) {
+      return browsePage(config, args);
+    },
+  },
+  browse_screenshot: {
+    description:
+      'Open a web page in a headless browser and take a screenshot you can see. Use when a page needs to be looked at visually (layout, images, charts, verifying something after actions). Supports actions and waitFor like browse.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        url: URL_NAME_SPEC,
+        actions: BROWSE_ACTIONS_SPEC,
+        waitFor: WAIT_FOR_SPEC,
+        fullPage: {
+          type: 'boolean',
+          description: 'Capture the whole page instead of the 1280x720 viewport.',
+        },
+        format: {
+          type: 'string',
+          enum: ['png', 'jpeg'],
+          description: 'Image format (default png).',
+        },
+      },
+      required: ['url'],
+    },
+    async execute(args, { config }) {
+      return browseScreenshot(config, args);
+    },
+  },
+  browse_extract: {
+    description:
+      'Open a web page and extract structured data matching a JSON spec. Each spec key maps to a CSS selector or an object like {"selector":"li","all":true,"fields":{"name":"a","price":{"selector":"b","type":"number"}}}. Use for repeated records, tables, prices and link lists.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        url: URL_NAME_SPEC,
+        spec: {
+          type: 'object',
+          description: 'Extraction spec: output keys mapped to CSS selectors or selector objects.',
+          additionalProperties: true,
+        },
+        actions: BROWSE_ACTIONS_SPEC,
+        waitFor: WAIT_FOR_SPEC,
+        maxChars: {
+          type: 'integer',
+          description: 'Max JSON characters to return (400-16000).',
+          minimum: 400,
+          maximum: 16000,
+        },
+      },
+      required: ['url', 'spec'],
+    },
+    async execute(args, { config }) {
+      return browseExtract(config, args);
+    },
+  },
+  browse_eval: {
+    description:
+      'Open a web page and run a JavaScript expression/script inside the page, returning its JSON value. Use for computed values (counts, text, attributes) that Markdown does not expose cleanly.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        url: URL_NAME_SPEC,
+        script: {
+          type: 'string',
+          description: 'JavaScript to evaluate in the page (should produce a JSON value).',
+          minLength: 1,
+          maxLength: 4000,
+        },
+        actions: BROWSE_ACTIONS_SPEC,
+        waitFor: WAIT_FOR_SPEC,
+        maxChars: {
+          type: 'integer',
+          description: 'Max JSON characters to return (400-16000).',
+          minimum: 400,
+          maximum: 16000,
+        },
+      },
+      required: ['url', 'script'],
+    },
+    async execute(args, { config }) {
+      return browseEval(config, args);
+    },
+  },
   file_list: {
     description: 'List files and folders inside an allowed folder.',
     parameters: {
@@ -665,6 +797,7 @@ export function isToolAvailable(name, config) {
   if (!Object.hasOwn(TOOLS, name)) return false;
   if (name.startsWith('file_'))
     return Array.isArray(config?.files?.allowedDirs) && config.files.allowedDirs.length > 0;
+  if (name === 'browse' || name.startsWith('browse_')) return isBrowserAvailable(config);
   return true;
 }
 
