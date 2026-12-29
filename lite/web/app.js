@@ -619,12 +619,14 @@ async function runChat({ text, regenerate = false, attachments = [] }) {
     setMood(mood);
     if (finalText && state.ttsOn) speak(finalText);
     await loadSession(state.sessionId);
+    await refreshSessions().catch(() => {});
   } catch (error) {
     typing.remove();
     setThinking(false);
     if (error?.name === 'AbortError') {
       stopPlayback();
       await loadSession(state.sessionId).catch(() => {});
+      await refreshSessions().catch(() => {});
     } else {
       assistant.remove();
       const bubble = addBubble('error', String(error.message ?? error));
@@ -1155,6 +1157,14 @@ function renderSettings() {
     'Auto-extract durable facts after each reply',
     'memory.autoExtract',
     c.memory?.autoExtract !== false,
+  );
+
+  const chatSection = addSettingsSection('Chat');
+  addCheckboxField(
+    chatSection,
+    'Auto-title new conversations from the first exchange',
+    'sessions.autoTitle',
+    c.sessions?.autoTitle !== false,
   );
 
   const fxSection = addSettingsSection('Effects');

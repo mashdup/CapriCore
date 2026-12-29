@@ -83,6 +83,8 @@ export function loadConfig({ configPath } = {}) {
       .map((cmd) => cmd.trim())
       .filter(Boolean);
   merged.memory = { autoExtract: true, semanticRecall: true, ...(merged.memory ?? {}) };
+  merged.sessions = { autoTitle: true, ...(merged.sessions ?? {}) };
+  merged.sessions.autoTitle = merged.sessions.autoTitle !== false;
   merged.context = {
     maxHistoryMessages: 24,
     maxContextChars: 24000,
@@ -138,6 +140,7 @@ export function publicConfig(config) {
     files: { allowedDirs: config.files?.allowedDirs ?? [] },
     shell: { cwd: config.shell?.cwd ?? '' },
     memory: { autoExtract: config.memory?.autoExtract !== false },
+    sessions: { autoTitle: config.sessions?.autoTitle !== false },
     embeddings: {
       baseUrl: config.embeddings?.baseUrl ?? '',
       model: config.embeddings?.model ?? '',
@@ -293,6 +296,13 @@ export function applyConfigPatch(config, patch) {
       ].slice(0, 40);
       config.tools = { ...(config.tools ?? {}), enabled };
       applied.tools = { enabled };
+    }
+  }
+  if (patch?.sessions) {
+    if (patch.sessions.autoTitle !== undefined) {
+      const autoTitle = patch.sessions.autoTitle === true;
+      config.sessions = { ...(config.sessions ?? {}), autoTitle };
+      applied.sessions = { ...(applied.sessions ?? {}), autoTitle };
     }
   }
   if (patch?.memory) {

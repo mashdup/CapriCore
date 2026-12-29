@@ -36,6 +36,9 @@
     "autoExtract": true,
     "semanticRecall": true
   },
+  "sessions": {
+    "autoTitle": true
+  },
   "context": {
     "maxHistoryMessages": 24,
     "maxContextChars": 24000,

@@ -291,3 +291,60 @@ test('tool toggles apply dynamically without recreating the agent', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('auto-titles a new conversation from its first exchange', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-agent-'));
+  const store = new Store(dir);
+  try {
+    store.createSession({ id: 'fresh', title: 'New chat' });
+    let titleCalls = 0;
+    const fetchImpl = async (_url, options) => {
+      const body = JSON.parse(options.body);
+      if (body.stream === false) {
+        titleCalls += 1;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '"Synthwave Chat"' } }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return sseResponse([
+        { choices: [{ delta: { content: 'Sure thing.' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    };
+    const cfg = testConfig();
+    cfg.sessions = { autoTitle: true };
+    const agent = new AgentCore({ config: cfg, store, fetchImpl, personality: 'You are Capri.' });
+    await agent.runTurn({ sessionId: 'fresh', text: 'Tell me about synthwave music' });
+    assert.equal(titleCalls, 1);
+    assert.equal(store.session('fresh').title, 'Synthwave Chat');
+
+    // A session with an explicit title is left alone.
+    store.createSession({ id: 'named', title: 'My project' });
+    await agent.runTurn({ sessionId: 'named', text: 'hello' });
+    assert.equal(titleCalls, 1);
+    assert.equal(store.session('named').title, 'My project');
+
+    // Fallback: derive a title from the owner text when the model call fails.
+    store.createSession({ id: 'fallback', title: 'New chat' });
+    const failing = async (_url, options) => {
+      const body = JSON.parse(options.body);
+      if (body.stream === false) return new Response('nope', { status: 500 });
+      return sseResponse([
+        { choices: [{ delta: { content: 'ok' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    };
+    const agent2 = new AgentCore({
+      config: cfg,
+      store,
+      fetchImpl: failing,
+      personality: 'You are Capri.',
+    });
+    await agent2.runTurn({ sessionId: 'fallback', text: 'Plan a weekend trip to the coast' });
+    assert.match(store.session('fallback').title, /^Plan a weekend trip/);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

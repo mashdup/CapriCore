@@ -102,3 +102,11 @@ test('API keys and embeddings config are editable and never returned raw', async
 
   assert.throws(() => applyConfigPatch(config, { llm: { apiKey: 'x'.repeat(600) } }), /too long/);
 });
+
+test('applyConfigPatch toggles sessions.autoTitle', () => {
+  const config = { sessions: { autoTitle: true } };
+  applyConfigPatch(config, { sessions: { autoTitle: false } });
+  assert.equal(config.sessions.autoTitle, false);
+  applyConfigPatch(config, { sessions: { autoTitle: true } });
+  assert.equal(config.sessions.autoTitle, true);
+});

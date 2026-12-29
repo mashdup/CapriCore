@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { chat } from '../providers/llm.mjs';
+import { chat, complete } from '../providers/llm.mjs';
 import { openAiTools, executeTool, TOOLS, isToolAvailable } from './tools.mjs';
 import { buildSystemPrompt } from './prompt.mjs';
 import { MemoryService } from '../memory.mjs';
@@ -39,6 +39,17 @@ const DEFAULT_CONTEXT = {
   keepRecentMessages: 8,
   summarize: true,
 };
+
+function sanitizeTitle(raw) {
+  let text = String(raw ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  text = text.replace(/^title\s*[:\-]\s*/i, '');
+  text = text.replace(/^["'`*#\s]+|["'`*\s]+$/g, '');
+  if (!text) return '';
+  if (text.length > 60) text = `${text.slice(0, 57).trimEnd()}…`;
+  return text.slice(0, 60);
+}
 
 function stripMoodTag(text) {
   const explicit = MOOD_TAG.exec(text);
@@ -213,6 +224,64 @@ export class AgentCore {
     return { history, summary: summary?.content ?? null };
   }
 
+  /** Renames a session from its first exchange when it still has a default title. */
+  async autoTitleSession(sessionId, userText, assistantText) {
+    try {
+      const session = this.store.session(sessionId);
+      if (!session) return;
+      const defaults = new Set([
+        '',
+        'new chat',
+        'chat',
+        String(this.characterName ?? '').toLowerCase(),
+      ]);
+      if (
+        !defaults.has(
+          String(session.title ?? '')
+            .toLowerCase()
+            .trim(),
+        )
+      )
+        return;
+      const title = await this.generateTitle(userText, assistantText);
+      if (title) this.store.renameSession(sessionId, title);
+    } catch {
+      // Title generation is best-effort.
+    }
+  }
+
+  async generateTitle(userText, assistantText) {
+    const cleanUser = String(userText ?? '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    let title = '';
+    try {
+      const { content } = await complete({
+        config: this.config.llm,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Create a short title for this conversation. Reply with ONLY the title: 2 to 6 words, no quotes, no trailing punctuation.',
+          },
+          {
+            role: 'user',
+            content: `Owner: ${cleanUser.slice(0, 500)}\nAssistant: ${String(assistantText ?? '').slice(0, 500)}`,
+          },
+        ],
+        maxTokens: 256,
+        temperature: 0.2,
+        signal: AbortSignal.timeout(12000),
+        fetchImpl: this.fetchImpl,
+      });
+      title = sanitizeTitle(content);
+    } catch {
+      // Fall back to a title derived from the owner's message.
+    }
+    if (!title) title = sanitizeTitle(cleanUser.split(/\s+/).slice(0, 6).join(' '));
+    return title;
+  }
+
   /**
    * Runs one conversational turn.
    */
@@ -337,6 +406,10 @@ export class AgentCore {
     mood = parsed.mood;
     const stored = parsed.text.trim();
     const assistantMessage = this.store.addMessage(sessionId, 'assistant', stored);
+
+    if (this.config.sessions?.autoTitle === true) {
+      await this.autoTitleSession(sessionId, promptText, stored);
+    }
 
     // Auto-extract durable facts in the background when enabled.
     if (this.config.memory?.autoExtract === true) {

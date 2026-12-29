@@ -261,6 +261,9 @@ lite/
   copy/regenerate/delete/edit-and-resend actions, memory search/edit/import, idle pose
   variation, idle sleep after 60 s, and `Esc` closes panels. The pet also shows a thinking
   indicator while a reply is pending.
+- **Auto-titled conversations** — a new chat (`New chat`) is renamed from its first
+  exchange (short LLM title, with a fallback derived from the owner's message) so the
+  session dropdown is readable. Toggle in **Settings → Chat** (`sessions.autoTitle`).
 - **Visual effects** (ported from the original): periodic **glitch bursts** (RGB-split
   brand/headings, horizontal glitch bars, slight screen jitter), a **CRT overlay**
   (scanlines, vignette, flicker) and **SVG lightning bolts** — around the brand on replies /
