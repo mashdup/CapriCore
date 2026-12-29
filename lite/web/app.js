@@ -80,7 +80,6 @@ const els = {
   send: $('#send'),
   stop: $('#stop'),
   attachBtn: $('#attach'),
-  lookBtn: $('#look'),
   fileInput: $('#file-input'),
   attachmentTray: $('#attachment-tray'),
   mic: $('#mic'),
@@ -511,28 +510,6 @@ async function addFiles(fileList) {
     }
   }
   renderAttachmentTray();
-}
-
-async function lookAtScreen() {
-  if (state.busy) return;
-  els.lookBtn.disabled = true;
-  try {
-    const shot = await (await api('/api/screen/capture', { method: 'POST' })).json();
-    if (!shot.image) throw new Error('Screen capture failed.');
-    state.pendingAttachments.push({
-      name: `screen-${Date.now()}.${shot.mime === 'image/png' ? 'png' : 'jpg'}`,
-      kind: 'image',
-      mime: shot.mime ?? 'image/jpeg',
-      dataUrl: shot.image,
-    });
-    renderAttachmentTray();
-    if (!els.input.value.trim()) els.input.value = 'Look at my screen and tell me what you see.';
-    await sendMessage();
-  } catch (error) {
-    addBubble('error', `Screen capture failed: ${error.message ?? error}`);
-  } finally {
-    els.lookBtn.disabled = false;
-  }
 }
 
 async function sendMessage(text) {
@@ -1568,7 +1545,6 @@ async function init() {
   els.send.addEventListener('click', () => sendMessage());
   els.stop.addEventListener('click', stopGenerating);
   els.attachBtn.addEventListener('click', () => els.fileInput.click());
-  els.lookBtn.addEventListener('click', lookAtScreen);
   els.fileInput.addEventListener('change', async () => {
     await addFiles(els.fileInput.files ?? []);
     els.fileInput.value = '';

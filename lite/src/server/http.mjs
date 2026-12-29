@@ -9,7 +9,6 @@ import { transcribe } from '../providers/stt.mjs';
 import { synthesize, openSpeechStream } from '../providers/tts.mjs';
 import { importWorkspaceFacts } from '../store/workspace-import.mjs';
 import { TOOLS, isToolAvailable } from '../agent/tools.mjs';
-import { captureScreen } from '../screen.mjs';
 
 function buildToolsCatalog(config) {
   const enabled = new Set(config.tools?.enabled ?? []);
@@ -280,16 +279,6 @@ export function createApp({ config, store, agent, token }) {
       }
       if (req.method === 'GET' && pathname === '/api/services') {
         return sendJson(res, 200, await buildServicesCatalog());
-      }
-      if (req.method === 'POST' && pathname === '/api/screen/capture') {
-        const shot = await captureScreen();
-        return sendJson(res, 200, {
-          image: shot.dataUrl,
-          width: shot.width,
-          height: shot.height,
-          mime: shot.mime,
-          capturedAt: new Date().toISOString(),
-        });
       }
       if (req.method === 'GET' && pathname === '/api/config') {
         return sendJson(res, 200, {

@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use base64::Engine as _;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -111,16 +110,57 @@ fn capture_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((buffer, target_w, target_h))
 }
 
-#[tauri::command]
-fn capture_screen() -> Result<serde_json::Value, String> {
-    let (buffer, width, height) = capture_screen_jpeg(1280)?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&buffer);
-    Ok(serde_json::json!({
-        "image": format!("data:image/jpeg;base64,{encoded}"),
-        "width": width,
-        "height": height,
-        "mime": "image/jpeg"
-    }))
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn collect_capri_window(
+    hwnd: windows::Win32::Foundation::HWND,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::core::BOOL {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    };
+    let list = &mut *(lparam.0 as *mut Vec<windows::Win32::Foundation::HWND>);
+    if !IsWindowVisible(hwnd).as_bool() {
+        return windows::core::BOOL(1);
+    }
+    let length = GetWindowTextLengthW(hwnd);
+    if !(1..=256).contains(&length) {
+        return windows::core::BOOL(1);
+    }
+    let mut buffer = vec![0u16; (length + 1) as usize];
+    let copied = GetWindowTextW(hwnd, &mut buffer);
+    if copied <= 0 {
+        return windows::core::BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&buffer[..copied as usize]);
+    if title == "Capri Lite" || title == "Capri" {
+        list.push(hwnd);
+    }
+    windows::core::BOOL(1)
+}
+
+/// Hides Capri's own windows so screenshots show the owner's desktop, not her UI.
+#[cfg(target_os = "windows")]
+fn hide_capri_windows() -> Vec<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, ShowWindow, SW_HIDE};
+    let mut handles: Vec<windows::Win32::Foundation::HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect_capri_window), LPARAM(&mut handles as *mut _ as isize));
+        for hwnd in &handles {
+            let _ = ShowWindow(*hwnd, SW_HIDE);
+        }
+    }
+    handles
+}
+
+#[cfg(target_os = "windows")]
+fn restore_capri_windows(handles: &[windows::Win32::Foundation::HWND]) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
+    unsafe {
+        for hwnd in handles {
+            let _ = ShowWindow(*hwnd, SW_SHOW);
+        }
+    }
 }
 
 fn state_file(app: &AppHandle) -> Option<PathBuf> {
@@ -254,7 +294,16 @@ fn main() {
             .get(index + 1)
             .cloned()
             .unwrap_or_else(|| "screen.jpg".to_string());
-        match capture_screen_jpeg(1280) {
+        #[cfg(target_os = "windows")]
+        let hidden = hide_capri_windows();
+        #[cfg(target_os = "windows")]
+        if !hidden.is_empty() {
+            thread::sleep(Duration::from_millis(180));
+        }
+        let result = capture_screen_jpeg(1280);
+        #[cfg(target_os = "windows")]
+        restore_capri_windows(&hidden);
+        match result {
             Ok((buffer, _, _)) => {
                 if let Err(error) = fs::write(&output, &buffer) {
                     eprintln!("{error}");
@@ -289,8 +338,7 @@ fn main() {
             minimize_window,
             toggle_maximize,
             hide_window,
-            open_external,
-            capture_screen
+            open_external
         ])
         .setup(move |app| {
             let child = start_core(port);
