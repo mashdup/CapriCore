@@ -93,7 +93,10 @@ test('system prompt combines persona, style, memory, tools and mood guidance', (
   assert.ok(prompt.startsWith(PERSONALITY_PROMPT_HEADER));
   assert.match(prompt, /You are Capri\./);
   assert.match(prompt, /COMMUNICATION STYLE: wild/);
-  assert.match(prompt, /WHAT YOU REMEMBER ABOUT THE OWNER:\n- The owner loves synthwave\./);
+  assert.match(
+    prompt,
+    /WHAT YOU REMEMBER ABOUT THE OWNER \(dated\):\n- \[\d{4}-\d{2}-\d{2}\] The owner loves synthwave\./,
+  );
   assert.match(prompt, /remember, recall/);
   assert.match(prompt, /\[mood:happy\|playful\|curious/);
 });

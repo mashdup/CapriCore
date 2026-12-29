@@ -55,6 +55,14 @@ async function main() {
   });
   const memory = new MemoryService({ store, config });
   void memory.embedMissing().catch(() => {});
+  void memory.maybeCurate().catch(() => {});
+  const curateTimer = setInterval(
+    () => {
+      void memory.maybeCurate().catch(() => {});
+    },
+    6 * 60 * 60 * 1000,
+  );
+  curateTimer.unref?.();
   const agent = new AgentCore({ config, store, memory });
   const token = process.env.CAPRI_LITE_TOKEN || randomBytes(32).toString('hex');
   const server = createApp({ config, store, agent, token });

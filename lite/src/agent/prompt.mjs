@@ -46,8 +46,14 @@ export function buildSystemPrompt({
   }
 
   if (facts.length) {
-    const lines = facts.map((fact) => `- ${fact.text}`).join('\n');
-    sections.push(`WHAT YOU REMEMBER ABOUT THE OWNER:\n${lines}`);
+    const lines = facts
+      .map((fact) => {
+        const date = new Date(fact.created_at ?? Date.now()).toISOString().slice(0, 10);
+        const kind = fact.kind && fact.kind !== 'fact' ? ` ${fact.kind}` : '';
+        return `- [${date}${kind}] ${fact.text}`;
+      })
+      .join('\n');
+    sections.push(`WHAT YOU REMEMBER ABOUT THE OWNER (dated):\n${lines}`);
   }
 
   const now = new Date();

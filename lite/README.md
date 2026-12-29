@@ -128,11 +128,24 @@ the active style is injected into every system prompt.
 
 ### Memory, context, files and shell
 
-- **Memory** — facts live in SQLite with FTS5 plus an embedding for hybrid recall.
-  Embeddings use a dependency-free local hashed embedder by default; set
+- **Memory (curator model)** — facts live in SQLite with FTS5 plus an embedding for hybrid
+  recall. Embeddings use a dependency-free local hashed embedder by default; set
   `embeddings.baseUrl`/`model` (OpenAI-compatible `/embeddings`) to use a remote provider.
-  `memory.autoExtract` (default on) extracts durable owner facts after each reply in the
-  background; duplicates are skipped by text containment and embedding similarity (~0.88).
+  - **Storage**: one dated plain-text fact per entry; category only `person`, `preference`
+    or `fact`. Capped at `memory.maxEntries` (default **50**); over the cap the
+    **lowest-value** entry is evicted (pinned entries are never evicted).
+  - **Write test** (`memory.autoExtract`, default on): the curator LLM applies Capri's
+    three-question test and only stores durable facts (names, relationships, recurring
+    projects, hard preferences, recurring dates, explicit "remember this"). Moods, one-off
+    questions and obvious/inferable details are dropped (logged as `skip`). Contradictions
+    are resolved with `update` instead of stacking; explicit keeps are `pinned`.
+  - **Weekly review** (`memory.autoCurate`, default on; `memory.curateIntervalDays` = 7):
+    prunes stale/superseded entries, merges recurring ones into one clean line, and never
+    invents facts. **Curate now** runs it on demand from the Memory panel.
+  - **Audit log + undo**: every add/update/delete/evict/merge/import/skip is appended to
+    `memory_log`. The Memory panel has a **History** view showing each change with its
+    reason and an **Undo** button (restores snapshots for adds, deletes, updates, merges
+    and imports).
 - **Context** — `context.maxHistoryMessages`, `maxContextChars`, `keepRecentMessages` and
   `summarize` control history size. When exceeded, older turns are summarised into a
   stored per-session summary (`CONVERSATION SUMMARY SO FAR` in the prompt).
@@ -142,9 +155,9 @@ the active style is injected into every system prompt.
 - **File access** (`files.allowedDirs`) — scoped `file_list` / `file_read` / `file_write`
   tools; paths are resolved and checked (realpath) to stay inside the allowed folders.
   Disabled until at least one folder is added in **Settings → Allowed folders**.
-- **Shell** (`shell.enabled`, default **off**) — the `shell` tool runs local commands with a
-  timeout and optional `shell.allowedCommands` prefixes. Enable it in **Settings → Enable
-  shell access** (or `CAPRI_LITE_SHELL=1`).
+- **Shell** (disabled by default) — the `shell` tool runs local commands with a timeout and
+  optional `shell.allowedCommands` prefixes. Enable it with the **shell** toggle in
+  **Settings → Tools** (or `CAPRI_LITE_SHELL=1`).
 - **Calculator & web search** — `calculator` evaluates expressions safely (no `eval`);
   `web_search` uses DuckDuckGo HTML with an Instant Answer API fallback.
 - **Settings → Tools** lists every tool with a checkbox; toggles persist to `tools.enabled`
@@ -184,6 +197,9 @@ The core listens on `127.0.0.1` only and is locked down:
 | `PUT`                  | `/api/memory/:id`                  | Edit a fact                                                                                         |
 | `DELETE`               | `/api/memory/:id`                  | Forget a fact                                                                                       |
 | `POST`                 | `/api/memory/import`               | Import facts from workspace `USER.md` / `MEMORY.md`                                                 |
+| `POST`                 | `/api/memory/curate`               | Run the weekly memory review now                                                                    |
+| `GET`                  | `/api/memory/log`                  | Audit log of memory changes                                                                         |
+| `POST`                 | `/api/memory/undo/:logId`          | Undo a logged memory change                                                                         |
 | `DELETE`               | `/api/sessions/:id/messages/:mid`  | Delete a message (`?truncate=1` to delete it and everything after)                                  |
 | `POST`                 | `/api/sessions/:id/truncate`       | `{ fromId }` — truncate for edit-and-resend                                                         |
 | `GET`                  | `/api/services`                    | Service discovery: online state, LLM models, TTS voices                                             |

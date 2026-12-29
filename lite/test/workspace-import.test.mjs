@@ -44,7 +44,7 @@ test('importWorkspaceFacts imports and deduplicates workspace files', () => {
         .map((f) => [f.text, f.kind])
         .sort(),
       [
-        ['Met on a rainy evening.', 'note'],
+        ['Met on a rainy evening.', 'fact'],
         ['The owner is called V.', 'person'],
         ['The owner lives in Night City.', 'person'],
       ],

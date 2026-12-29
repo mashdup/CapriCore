@@ -91,6 +91,10 @@ const els = {
   memorySearch: $('#memory-search'),
   memoryImport: $('#memory-import'),
   memoryStatus: $('#memory-status'),
+  memoryCurate: $('#memory-curate'),
+  memoryHistory: $('#memory-history'),
+  memoryLog: $('#memory-log'),
+  memoryCap: $('#memory-cap'),
   settingsPanel: $('#settings-panel'),
   settingsBody: $('#settings-body'),
   settingsForm: $('#settings-form'),
@@ -875,6 +879,8 @@ async function refreshMemory() {
   const query = els.memorySearch.value.trim();
   const url = query ? `/api/memory?q=${encodeURIComponent(query)}` : '/api/memory';
   const { facts } = await (await api(url)).json();
+  const max = state.config?.memory?.maxEntries ?? 50;
+  if (els.memoryCap) els.memoryCap.textContent = query ? '' : `${facts.length} / ${max}`;
   els.memoryList.innerHTML = '';
   if (!facts.length) {
     const li = document.createElement('li');
@@ -891,7 +897,9 @@ async function refreshMemory() {
     text.textContent = fact.text;
     const kind = document.createElement('span');
     kind.className = 'kind';
-    kind.textContent = fact.kind;
+    const date = new Date(fact.created_at ?? Date.now()).toLocaleDateString();
+    kind.textContent = `${fact.kind}${fact.pinned ? ' · pinned' : ''} · ${date}`;
+    if (fact.value !== undefined) kind.title = `value ${fact.value}`;
     text.append(kind);
 
     const actions = document.createElement('span');
@@ -937,7 +945,8 @@ async function refreshMemory() {
             method: 'PUT',
             body: JSON.stringify({ text: value }),
           });
-          refreshMemory();
+          await refreshMemory();
+          if (!els.memoryLog.hidden) await loadMemoryLog();
         } catch (error) {
           memoryStatus(String(error.message ?? error));
         }
@@ -951,12 +960,105 @@ async function refreshMemory() {
     remove.title = 'Forget';
     remove.addEventListener('click', async () => {
       await api(`/api/memory/${fact.id}`, { method: 'DELETE' });
-      refreshMemory();
+      await refreshMemory();
+      if (!els.memoryLog.hidden) await loadMemoryLog();
     });
 
     actions.append(edit, remove);
     li.append(text, actions);
     els.memoryList.append(li);
+  }
+}
+
+async function loadMemoryLog() {
+  try {
+    const { log } = await (await api('/api/memory/log?limit=60')).json();
+    renderMemoryLog(log);
+  } catch (error) {
+    memoryStatus(String(error.message ?? error));
+  }
+}
+
+function renderMemoryLog(entries) {
+  els.memoryLog.innerHTML = '';
+  if (!entries.length) {
+    const empty = document.createElement('div');
+    empty.className = 'log-empty';
+    empty.textContent = 'No memory changes logged yet.';
+    els.memoryLog.append(empty);
+    return;
+  }
+  for (const entry of entries) {
+    const row = document.createElement('div');
+    row.className = `log-entry${entry.undone ? ' undone' : ''}`;
+    const head = document.createElement('div');
+    head.className = 'log-head';
+    const badge = document.createElement('span');
+    badge.className = `log-badge ${entry.action}`;
+    badge.textContent = entry.action;
+    const time = document.createElement('span');
+    time.className = 'log-time';
+    time.textContent = new Date(entry.created_at).toLocaleString();
+    head.append(badge, time);
+    if (!entry.undone && !['skip', 'undo'].includes(entry.action)) {
+      const undo = document.createElement('button');
+      undo.type = 'button';
+      undo.className = 'ghost log-undo';
+      undo.textContent = 'Undo';
+      undo.addEventListener('click', async () => {
+        try {
+          await api(`/api/memory/undo/${entry.id}`, { method: 'POST' });
+          memoryStatus('Undone.');
+          await refreshMemory();
+          await loadMemoryLog();
+        } catch (error) {
+          memoryStatus(String(error.message ?? error));
+        }
+      });
+      head.append(undo);
+    }
+    row.append(head);
+    if (entry.reason) {
+      const reason = document.createElement('div');
+      reason.className = 'log-reason';
+      reason.textContent = entry.reason;
+      row.append(reason);
+    }
+    const lines = [];
+    for (const fact of entry.before ?? []) lines.push(`− ${fact.text}`);
+    for (const fact of entry.after ?? []) lines.push(`+ ${fact.text}`);
+    if (lines.length) {
+      const body = document.createElement('div');
+      body.className = 'log-text';
+      body.textContent = lines.join('\n');
+      row.append(body);
+    }
+    if (entry.undone) {
+      const tag = document.createElement('div');
+      tag.className = 'log-undone';
+      tag.textContent = 'undone';
+      row.append(tag);
+    }
+    els.memoryLog.append(row);
+  }
+}
+
+async function curateMemory() {
+  els.memoryCurate.disabled = true;
+  memoryStatus('Curating memory…');
+  try {
+    const { summary } = await (await api('/api/memory/curate', { method: 'POST' })).json();
+    const parts = [];
+    if (summary?.deleted) parts.push(`${summary.deleted} deleted`);
+    if (summary?.updated) parts.push(`${summary.updated} updated`);
+    if (summary?.merged) parts.push(`${summary.merged} merged`);
+    memoryStatus(parts.length ? `Curated: ${parts.join(', ')}.` : 'Curated: nothing to change.');
+    await refreshMemory();
+    if (!els.memoryLog.hidden) await loadMemoryLog();
+  } catch (error) {
+    memoryStatus(String(error.message ?? error));
+  } finally {
+    els.memoryCurate.disabled = false;
   }
 }
 
@@ -1157,6 +1259,12 @@ function renderSettings() {
     'Auto-extract durable facts after each reply',
     'memory.autoExtract',
     c.memory?.autoExtract !== false,
+  );
+  addCheckboxField(
+    memorySection,
+    'Weekly memory review (curate)',
+    'memory.autoCurate',
+    c.memory?.autoCurate !== false,
   );
 
   const chatSection = addSettingsSection('Chat');
@@ -1513,10 +1621,17 @@ async function init() {
       memoryStatus(
         result.imported ? `Imported ${result.imported} fact(s).` : 'Nothing new to import.',
       );
-      refreshMemory();
+      await refreshMemory();
+      if (!els.memoryLog.hidden) await loadMemoryLog();
     } catch (error) {
       memoryStatus(String(error.message ?? error));
     }
+  });
+  els.memoryCurate.addEventListener('click', curateMemory);
+  els.memoryHistory.addEventListener('click', async () => {
+    els.memoryLog.hidden = !els.memoryLog.hidden;
+    els.memoryHistory.classList.toggle('active', !els.memoryLog.hidden);
+    if (!els.memoryLog.hidden) await loadMemoryLog();
   });
   const unlockAudio = () => {
     try {

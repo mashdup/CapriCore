@@ -34,7 +34,10 @@
   },
   "memory": {
     "autoExtract": true,
-    "semanticRecall": true
+    "semanticRecall": true,
+    "autoCurate": true,
+    "maxEntries": 50,
+    "curateIntervalDays": 7
   },
   "sessions": {
     "autoTitle": true

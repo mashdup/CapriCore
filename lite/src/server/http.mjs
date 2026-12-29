@@ -516,23 +516,52 @@ export function createApp({ config, store, agent, token }) {
         const fact = await agent.memory.remember(
           text.slice(0, 500),
           String(body.kind ?? 'fact').slice(0, 24),
+          {
+            reason: 'added by owner',
+            value: body.value === undefined ? 65 : body.value,
+            pinned: body.pinned === true,
+          },
         );
         return sendJson(res, 201, { fact });
       }
       if (req.method === 'POST' && pathname === '/api/memory/import') {
         const result = importWorkspaceFacts(store);
-        if (result.imported) await agent.memory.embedMissing();
-        return sendJson(res, 200, result);
+        if (result.imported) {
+          await agent.memory.embedMissing();
+          await agent.memory.enforceCap();
+          agent.memory.logImport(result.added, result.sources);
+        }
+        const { added, ...summary } = result;
+        return sendJson(res, 200, summary);
+      }
+      if (req.method === 'POST' && pathname === '/api/memory/curate') {
+        const summary = await agent.memory.curate({ reason: 'manual review' });
+        return sendJson(res, 200, { summary, facts: store.listFacts() });
+      }
+      if (req.method === 'GET' && pathname === '/api/memory/log') {
+        const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 60));
+        return sendJson(res, 200, { log: store.listLog(limit) });
+      }
+      const undoMatch = /^\/api\/memory\/undo\/(\d+)$/.exec(pathname);
+      if (undoMatch && req.method === 'POST') {
+        return sendJson(res, 200, await agent.memory.undoLog(Number(undoMatch[1])));
       }
       const factMatch = /^\/api\/memory\/(\d+)$/.exec(pathname);
       if (factMatch && req.method === 'PUT') {
         const body = await readJson(req);
-        const fact = await agent.memory.update(Number(factMatch[1]), body.text, body.kind);
+        const fact = await agent.memory.update(Number(factMatch[1]), body.text, body.kind, {
+          reason: 'edited by owner',
+          value: body.value,
+          pinned: body.pinned === undefined ? undefined : body.pinned === true,
+        });
         if (!fact) return sendJson(res, 404, { error: 'Fact not found' });
         return sendJson(res, 200, { fact });
       }
       if (factMatch && req.method === 'DELETE') {
-        return sendJson(res, 200, { removed: store.deleteFact(Number(factMatch[1])) });
+        const removed = await agent.memory.remove(Number(factMatch[1]), {
+          reason: 'deleted by owner',
+        });
+        return sendJson(res, 200, { removed });
       }
 
       // ---- static web UI ----

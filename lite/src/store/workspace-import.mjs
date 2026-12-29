@@ -32,9 +32,10 @@ export function parseWorkspaceMarkdown(text) {
 export function importWorkspaceFacts(store, { dirs = DEFAULT_IMPORT_DIRS } = {}) {
   const files = [
     { name: 'USER.md', kind: 'person' },
-    { name: 'MEMORY.md', kind: 'note' },
+    { name: 'MEMORY.md', kind: 'fact' },
   ];
   const sources = [];
+  const added = [];
   let imported = 0;
   let skipped = 0;
 
@@ -55,7 +56,7 @@ export function importWorkspaceFacts(store, { dirs = DEFAULT_IMPORT_DIRS } = {})
           skipped += 1;
           continue;
         }
-        store.addFact(fact, kind);
+        added.push(store.addFact(fact, kind, { value: 55 }));
         imported += 1;
         fileImported += 1;
       }
@@ -67,5 +68,5 @@ export function importWorkspaceFacts(store, { dirs = DEFAULT_IMPORT_DIRS } = {})
     }
   }
 
-  return { imported, skipped, sources };
+  return { imported, skipped, sources, added };
 }

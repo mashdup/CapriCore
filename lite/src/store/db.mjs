@@ -69,7 +69,36 @@ CREATE TABLE IF NOT EXISTS session_summaries (
   upto_id INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS memory_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  action TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  before TEXT,
+  after TEXT,
+  undone INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
 `;
+
+function parseLogRow(row) {
+  if (!row) return row;
+  const entry = { ...row, undone: Boolean(row.undone) };
+  try {
+    entry.before = row.before ? JSON.parse(row.before) : [];
+  } catch {
+    entry.before = [];
+  }
+  try {
+    entry.after = row.after ? JSON.parse(row.after) : [];
+  } catch {
+    entry.after = [];
+  }
+  return entry;
+}
 
 function ftsQuery(text) {
   const tokens = String(text ?? '')
@@ -91,7 +120,13 @@ export class Store {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
     ensureColumn(this.db, 'facts', 'embedding', 'BLOB');
+    ensureColumn(this.db, 'facts', 'value', 'INTEGER NOT NULL DEFAULT 50');
+    ensureColumn(this.db, 'facts', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn(this.db, 'messages', 'attachments', 'TEXT');
+    // Curator rules: only person / preference / fact categories are allowed.
+    this.db.exec(
+      "UPDATE facts SET kind = 'fact' WHERE kind NOT IN ('person', 'preference', 'fact')",
+    );
   }
 
   close() {
@@ -196,12 +231,18 @@ export class Store {
   }
 
   // ---- memory (facts) ----
-  addFact(text, kind = 'fact') {
+  addFact(text, kind = 'fact', { value = 50, pinned = false } = {}) {
     const now = Date.now();
     const result = this.db
-      .prepare('INSERT INTO facts (text, kind, created_at, last_used) VALUES (?, ?, ?, ?)')
-      .run(text, kind, now, now);
+      .prepare(
+        'INSERT INTO facts (text, kind, created_at, last_used, value, pinned) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(text, kind, now, now, value, pinned ? 1 : 0);
     return plain(this.db.prepare('SELECT * FROM facts WHERE id = ?').get(result.lastInsertRowid));
+  }
+
+  getFact(id) {
+    return plain(this.db.prepare('SELECT * FROM facts WHERE id = ?').get(Number(id)));
   }
 
   listFacts(limit = 200) {
@@ -210,20 +251,122 @@ export class Store {
     );
   }
 
+  countFacts() {
+    return this.db.prepare('SELECT COUNT(*) AS n FROM facts').get().n;
+  }
+
+  evictionCandidate() {
+    return plain(
+      this.db
+        .prepare(
+          'SELECT * FROM facts WHERE pinned = 0 ORDER BY value ASC, last_used ASC, created_at ASC LIMIT 1',
+        )
+        .get(),
+    );
+  }
+
+  restoreFact(snapshot) {
+    if (!snapshot || !Number.isInteger(Number(snapshot.id))) return null;
+    const id = Number(snapshot.id);
+    const existing = this.db.prepare('SELECT id FROM facts WHERE id = ?').get(id);
+    const createdAt = snapshot.created_at ?? Date.now();
+    const lastUsed = snapshot.last_used ?? Date.now();
+    if (existing) {
+      this.db
+        .prepare(
+          'UPDATE facts SET text = ?, kind = ?, value = ?, pinned = ?, created_at = ?, last_used = ?, embedding = NULL WHERE id = ?',
+        )
+        .run(
+          snapshot.text,
+          snapshot.kind ?? 'fact',
+          snapshot.value ?? 50,
+          snapshot.pinned ? 1 : 0,
+          createdAt,
+          lastUsed,
+          id,
+        );
+    } else {
+      this.db
+        .prepare(
+          'INSERT INTO facts (id, text, kind, created_at, last_used, value, pinned) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          id,
+          snapshot.text,
+          snapshot.kind ?? 'fact',
+          createdAt,
+          lastUsed,
+          snapshot.value ?? 50,
+          snapshot.pinned ? 1 : 0,
+        );
+    }
+    return this.getFact(id);
+  }
+
   deleteFact(id) {
-    const result = this.db.prepare('DELETE FROM facts WHERE id = ?').run(id);
+    const result = this.db.prepare('DELETE FROM facts WHERE id = ?').run(Number(id));
     return result.changes > 0;
   }
 
-  updateFact(id, text, kind) {
+  updateFact(id, text, kind, { value, pinned } = {}) {
     const clean = String(text ?? '').trim();
     if (!clean) throw new Error('Fact text is required.');
     const existing = this.db.prepare('SELECT * FROM facts WHERE id = ?').get(Number(id));
     if (!existing) return null;
     this.db
-      .prepare('UPDATE facts SET text = ?, kind = ? WHERE id = ?')
-      .run(clean.slice(0, 500), String(kind || existing.kind).slice(0, 24), Number(id));
+      .prepare('UPDATE facts SET text = ?, kind = ?, value = ?, pinned = ? WHERE id = ?')
+      .run(
+        clean.slice(0, 500),
+        String(kind || existing.kind).slice(0, 24),
+        value === undefined ? existing.value : value,
+        pinned === undefined ? existing.pinned : pinned ? 1 : 0,
+        Number(id),
+      );
     return plain(this.db.prepare('SELECT * FROM facts WHERE id = ?').get(Number(id)));
+  }
+
+  // ---- memory audit log + meta ----
+  addLog({ action, reason = '', before = null, after = null }) {
+    const result = this.db
+      .prepare(
+        'INSERT INTO memory_log (action, reason, before, after, created_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(
+        action,
+        reason,
+        before ? JSON.stringify(before) : null,
+        after ? JSON.stringify(after) : null,
+        Date.now(),
+      );
+    return this.getLog(result.lastInsertRowid);
+  }
+
+  getLog(id) {
+    return parseLogRow(this.db.prepare('SELECT * FROM memory_log WHERE id = ?').get(Number(id)));
+  }
+
+  listLog(limit = 100) {
+    return this.db
+      .prepare('SELECT * FROM memory_log ORDER BY id DESC LIMIT ?')
+      .all(limit)
+      .map(parseLogRow);
+  }
+
+  markLogUndone(id) {
+    this.db.prepare('UPDATE memory_log SET undone = 1 WHERE id = ?').run(Number(id));
+  }
+
+  getMeta(key) {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key);
+    return row ? row.value : null;
+  }
+
+  setMeta(key, value) {
+    this.db
+      .prepare(
+        'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      )
+      .run(key, String(value));
   }
 
   factExists(text) {

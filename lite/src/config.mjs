@@ -82,7 +82,14 @@ export function loadConfig({ configPath } = {}) {
       .split(/[\n,]/)
       .map((cmd) => cmd.trim())
       .filter(Boolean);
-  merged.memory = { autoExtract: true, semanticRecall: true, ...(merged.memory ?? {}) };
+  merged.memory = {
+    autoExtract: true,
+    semanticRecall: true,
+    autoCurate: true,
+    maxEntries: 50,
+    curateIntervalDays: 7,
+    ...(merged.memory ?? {}),
+  };
   merged.sessions = { autoTitle: true, ...(merged.sessions ?? {}) };
   merged.sessions.autoTitle = merged.sessions.autoTitle !== false;
   merged.context = {
@@ -139,7 +146,11 @@ export function publicConfig(config) {
     },
     files: { allowedDirs: config.files?.allowedDirs ?? [] },
     shell: { cwd: config.shell?.cwd ?? '' },
-    memory: { autoExtract: config.memory?.autoExtract !== false },
+    memory: {
+      autoExtract: config.memory?.autoExtract !== false,
+      autoCurate: config.memory?.autoCurate !== false,
+      maxEntries: config.memory?.maxEntries ?? 50,
+    },
     sessions: { autoTitle: config.sessions?.autoTitle !== false },
     embeddings: {
       baseUrl: config.embeddings?.baseUrl ?? '',
@@ -315,6 +326,18 @@ export function applyConfigPatch(config, patch) {
       const semanticRecall = patch.memory.semanticRecall === true;
       config.memory = { ...(config.memory ?? {}), semanticRecall };
       applied.memory = { ...(applied.memory ?? {}), semanticRecall };
+    }
+    if (patch.memory.autoCurate !== undefined) {
+      const autoCurate = patch.memory.autoCurate === true;
+      config.memory = { ...(config.memory ?? {}), autoCurate };
+      applied.memory = { ...(applied.memory ?? {}), autoCurate };
+    }
+    if (patch.memory.maxEntries !== undefined) {
+      const maxEntries = Number(patch.memory.maxEntries);
+      if (!Number.isInteger(maxEntries) || maxEntries < 5 || maxEntries > 200)
+        throw invalid('memory.maxEntries must be an integer between 5 and 200.');
+      config.memory = { ...(config.memory ?? {}), maxEntries };
+      applied.memory = { ...(applied.memory ?? {}), maxEntries };
     }
   }
   return applied;
