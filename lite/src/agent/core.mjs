@@ -86,12 +86,13 @@ export function messageContentForLlm(message, { includeImages = false } = {}) {
 }
 
 export class AgentCore {
-  constructor({ config, store, fetchImpl = fetch, personality, memory }) {
+  constructor({ config, store, fetchImpl = fetch, personality, memory, captureScreen }) {
     this.config = config;
     this.store = store;
     this.fetchImpl = fetchImpl;
     this.personalityOverride = personality;
     this.memory = memory ?? new MemoryService({ store, config, fetchImpl });
+    this.captureScreen = captureScreen;
   }
 
   get maxIterations() {
@@ -324,7 +325,13 @@ export class AgentCore {
     const system = await this.systemPrompt(promptText, sessionId);
     const messages = [{ role: 'system', content: system }, ...history];
     const tools = openAiTools(this.availableToolNames(), this.config);
-    const ctx = { store: this.store, config: this.config, sessionId, memory: this.memory };
+    const ctx = {
+      store: this.store,
+      config: this.config,
+      sessionId,
+      memory: this.memory,
+      captureScreen: this.captureScreen,
+    };
 
     let finalText = '';
     let mood = null;
@@ -369,11 +376,28 @@ export class AgentCore {
           emit({ type: 'tool', name: call.name, status: 'start' });
           const outcome = await executeTool(call.name, call.arguments, ctx);
           emit({ type: 'tool', name: call.name, status: 'done', ok: !outcome.error });
+          let result = outcome.error ? { error: outcome.error } : outcome.result;
+          let imageDataUrl = null;
+          if (result && typeof result === 'object' && typeof result.imageDataUrl === 'string') {
+            imageDataUrl = result.imageDataUrl;
+            const { imageDataUrl: _omit, ...rest } = result;
+            result = rest;
+          }
           messages.push({
             role: 'tool',
             tool_call_id: call.id,
-            content: JSON.stringify(outcome.error ? { error: outcome.error } : outcome.result),
+            content: JSON.stringify(result),
           });
+          if (imageDataUrl) {
+            // Give the model the captured image as a vision input on the next pass.
+            messages.push({
+              role: 'user',
+              content: [
+                { type: 'text', text: "Screenshot of the owner's screen (just captured):" },
+                { type: 'image_url', image_url: { url: imageDataUrl } },
+              ],
+            });
+          }
         }
 
         if (iteration === this.maxIterations - 1) {

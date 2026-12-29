@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { captureScreen } from '../screen.mjs';
 
 function stripHtml(text) {
   return text
@@ -432,6 +433,21 @@ export const TOOLS = {
         iso: now.toISOString(),
         local: now.toLocaleString(),
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      };
+    },
+  },
+  look_at_screen: {
+    description:
+      "Capture the owner's screen and see it. Use when the owner asks what is on their screen or about something visual on their desktop.",
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    async execute(_args, ctx) {
+      const capture = ctx?.captureScreen ?? captureScreen;
+      const shot = await capture();
+      return {
+        imageDataUrl: shot.dataUrl,
+        width: shot.width,
+        height: shot.height,
+        capturedAt: new Date().toISOString(),
       };
     },
   },

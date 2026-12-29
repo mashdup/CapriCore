@@ -13,6 +13,9 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+screenshots = "0.8.10"
+base64 = "0.23.1"
+image = { version = "0.24", default-features = false, features = ["jpeg"] }
 
 [profile.release]
 opt-level = "s"

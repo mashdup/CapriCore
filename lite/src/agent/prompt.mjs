@@ -25,6 +25,7 @@ export function buildSystemPrompt({
       '- Speak directly and naturally in character; follow the owner’s preferred tone.',
       '- Never claim a real-world action you did not actually take.',
       '- Your saved memory and conversation history are stored locally and persist across restarts. Never claim you lose memory or cannot remember after a restart; use `recall` to check saved facts.',
+      '- You can see the screen only when a screenshot is attached or provided by the `look_at_screen` tool; never claim to see it otherwise.',
       '- The owner may attach images or files to a message; use them when relevant.',
       '- You may start a reply with one expression tag: [mood:happy|playful|curious|surprised|sad|sleepy|excited|shy|laughing|calm]. The app shows it on your avatar and strips it from the stored text.',
     ].join('\n'),
@@ -41,6 +42,7 @@ export function buildSystemPrompt({
         `You can call these tools when useful: ${toolNames.join(', ')}.`,
         '- Use `remember` for durable facts the owner shares (name, preferences, important dates). Saved facts persist across restarts.',
         '- Use `recall` before answering when the owner references something from the past.',
+        '- Use `look_at_screen` when the owner asks what is on their screen or about something visual on their desktop.',
         '- Do not mention tool names or JSON to the owner; just use the result naturally.',
       ].join('\n'),
     );

@@ -348,3 +348,69 @@ test('auto-titles a new conversation from its first exchange', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('look_at_screen injects the screenshot into the next model call', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-agent-'));
+  const store = new Store(dir);
+  try {
+    let call = 0;
+    let secondBody = null;
+    const fetchImpl = async (_url, options) => {
+      call += 1;
+      const body = JSON.parse(options.body);
+      if (call === 1) {
+        return sseResponse([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_shot',
+                      function: { name: 'look_at_screen', arguments: '{}' },
+                    },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+        ]);
+      }
+      secondBody = body;
+      return sseResponse([
+        { choices: [{ delta: { content: 'I see a desktop.' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    };
+    const cfg = testConfig();
+    cfg.tools.enabled = ['look_at_screen'];
+    const agent = new AgentCore({
+      config: cfg,
+      store,
+      fetchImpl,
+      personality: 'You are Capri.',
+      captureScreen: async () => ({
+        dataUrl: 'data:image/jpeg;base64,SHOTDATA',
+        width: 10,
+        height: 10,
+      }),
+    });
+    const result = await agent.runTurn({ sessionId: 'default', text: 'what is on my screen?' });
+    assert.equal(result.text, 'I see a desktop.');
+    const toolMessage = secondBody.messages.find((message) => message.role === 'tool');
+    assert.ok(toolMessage, 'tool result message present');
+    assert.ok(!toolMessage.content.includes('SHOTDATA'), 'image bytes not in tool text');
+    const shotMessage = secondBody.messages.find(
+      (message) => message.role === 'user' && Array.isArray(message.content),
+    );
+    assert.ok(shotMessage, 'screenshot user message present');
+    assert.equal(shotMessage.content[1].type, 'image_url');
+    assert.equal(shotMessage.content[1].image_url.url, 'data:image/jpeg;base64,SHOTDATA');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

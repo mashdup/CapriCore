@@ -70,6 +70,7 @@
       "recall",
       "forget",
       "get_time",
+      "look_at_screen",
       "calculator",
       "web_search",
       "http_get",

@@ -158,6 +158,12 @@ the active style is injected into every system prompt.
 - **Shell** (disabled by default) — the `shell` tool runs local commands with a timeout and
   optional `shell.allowedCommands` prefixes. Enable it with the **shell** toggle in
   **Settings → Tools** (or `CAPRI_LITE_SHELL=1`).
+- **Sight (screen vision)** — the **👁** button captures the desktop and sends it with the
+  message; the `look_at_screen` tool lets Capri look when the owner asks about their screen
+  (toggle it in **Settings → Tools**). Capture is native: the desktop shell binary
+  (`--capture-screen`) grabs the primary monitor as JPEG on Windows, with `screencapture` /
+  `grim` / `import` / `gnome-screenshot` fallbacks on macOS/Linux. The screenshot is injected
+  as an `image_url` vision input for the next model pass (never as base64 tool text).
 - **Calculator & web search** — `calculator` evaluates expressions safely (no `eval`);
   `web_search` uses DuckDuckGo HTML with an Instant Answer API fallback.
 - **Settings → Tools** lists every tool with a checkbox; toggles persist to `tools.enabled`
@@ -203,6 +209,7 @@ The core listens on `127.0.0.1` only and is locked down:
 | `DELETE`               | `/api/sessions/:id/messages/:mid`  | Delete a message (`?truncate=1` to delete it and everything after)                                  |
 | `POST`                 | `/api/sessions/:id/truncate`       | `{ fromId }` — truncate for edit-and-resend                                                         |
 | `GET`                  | `/api/services`                    | Service discovery: online state, LLM models, TTS voices                                             |
+| `POST`                 | `/api/screen/capture`              | Capture the screen and return an image data URL                                                     |
 | `GET`/`PUT`            | `/api/character/state`             | Shared character state (`mood`, `speaking`, `thinking`) for the pet window                          |
 | `GET`                  | `/api/character`                   | Personality, active style, available styles                                                         |
 | `PUT`                  | `/api/character/style`             | `{ style }` — neutral / romantic / business / wild                                                  |

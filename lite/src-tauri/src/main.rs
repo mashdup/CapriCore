@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use base64::Engine as _;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -69,6 +70,10 @@ fn start_core(port: u16) -> Option<Child> {
         .current_dir(&root)
         .env("CAPRI_LITE_PORT", port.to_string())
         .env("CAPRI_LITE_LIFELINE", "stdin")
+        .env(
+            "CAPRI_LITE_SHELL_BIN",
+            std::env::current_exe().unwrap_or_default(),
+        )
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|error| eprintln!("Failed to launch Node core: {error}"))
@@ -77,6 +82,45 @@ fn start_core(port: u16) -> Option<Child> {
         wait_for_port(port, Duration::from_secs(20));
     }
     child
+}
+
+fn capture_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32), String> {
+    let screens = screenshots::Screen::all().map_err(|error| error.to_string())?;
+    let screen = screens
+        .iter()
+        .find(|screen| screen.display_info.is_primary)
+        .or_else(|| screens.first())
+        .ok_or_else(|| "No screen found".to_string())?;
+    let image = screen.capture().map_err(|error| error.to_string())?;
+    let (width, height) = image.dimensions();
+    let scale = (max_width as f32 / width.max(height) as f32).min(1.0);
+    let (target_w, target_h) = (
+        ((width as f32 * scale).round() as u32).max(1),
+        ((height as f32 * scale).round() as u32).max(1),
+    );
+    let resized = if scale < 1.0 {
+        image::imageops::resize(&image, target_w, target_h, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let mut buffer = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, 80);
+    encoder
+        .encode_image(&image::DynamicImage::ImageRgba8(resized))
+        .map_err(|error| error.to_string())?;
+    Ok((buffer, target_w, target_h))
+}
+
+#[tauri::command]
+fn capture_screen() -> Result<serde_json::Value, String> {
+    let (buffer, width, height) = capture_screen_jpeg(1280)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&buffer);
+    Ok(serde_json::json!({
+        "image": format!("data:image/jpeg;base64,{encoded}"),
+        "width": width,
+        "height": height,
+        "mime": "image/jpeg"
+    }))
 }
 
 fn state_file(app: &AppHandle) -> Option<PathBuf> {
@@ -204,6 +248,27 @@ fn open_external(url: String) -> Result<(), String> {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(index) = args.iter().position(|arg| arg == "--capture-screen") {
+        let output = args
+            .get(index + 1)
+            .cloned()
+            .unwrap_or_else(|| "screen.jpg".to_string());
+        match capture_screen_jpeg(1280) {
+            Ok((buffer, _, _)) => {
+                if let Err(error) = fs::write(&output, &buffer) {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+                std::process::exit(0);
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let port: u16 = std::env::var("CAPRI_LITE_PORT")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -224,7 +289,8 @@ fn main() {
             minimize_window,
             toggle_maximize,
             hide_window,
-            open_external
+            open_external,
+            capture_screen
         ])
         .setup(move |app| {
             let child = start_core(port);

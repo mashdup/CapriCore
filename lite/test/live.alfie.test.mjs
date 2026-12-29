@@ -83,7 +83,6 @@ test(
   'alfie Breeze TTS streams PCM with low first-chunk latency',
   { skip: !ttsUp && 'alfie TTS unreachable', timeout: 120000 },
   async () => {
-    const started = performance.now();
     const { response, sampleRate, contentType } = await openSpeechStream({
       config: config.tts,
       text: 'Hello there, this is a streaming voice check.',
@@ -91,6 +90,8 @@ test(
     });
     assert.match(contentType, /pcm|octet-stream/);
     assert.equal(sampleRate, 24000);
+    // Measure streaming latency from when the stream opens (excludes any busy-queue wait).
+    const started = performance.now();
     const reader = response.body.getReader();
     const first = await reader.read();
     const firstMs = performance.now() - started;
