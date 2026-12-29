@@ -356,7 +356,7 @@ function runShell(command, config, dataDir) {
 export const TOOLS = {
   remember: {
     description:
-      'Save a durable fact about the owner or their preferences so you can recall it in future conversations. Use concise third-person statements.',
+      'Save a durable fact about the owner or their preferences so you can recall it in future conversations. Use concise third-person statements. If the fact is already stored the tool still succeeds and reports duplicate: true — do not retry or claim it failed.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -369,7 +369,7 @@ export const TOOLS = {
         },
         kind: {
           type: 'string',
-          description: 'Category: fact, preference, person, or note.',
+          description: 'Category: fact, preference, or person.',
           maxLength: 24,
         },
       },
@@ -380,11 +380,18 @@ export const TOOLS = {
         const fact = await memory.remember(
           String(text).trim(),
           String(kind || 'fact').slice(0, 24),
+          { value: 75, reason: 'saved by Capri via remember tool' },
         );
-        return { saved: !fact.duplicate, id: fact.id, text: fact.text };
+        return {
+          saved: true,
+          duplicate: Boolean(fact.duplicate),
+          alreadyKnown: Boolean(fact.duplicate),
+          id: fact.id,
+          text: fact.text,
+        };
       }
       const fact = store.addFact(String(text).trim(), String(kind || 'fact').slice(0, 24));
-      return { saved: true, id: fact.id, text: fact.text };
+      return { saved: true, duplicate: false, alreadyKnown: false, id: fact.id, text: fact.text };
     },
   },
   recall: {

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { Store } from '../src/store/db.mjs';
 import { MemoryService } from '../src/memory.mjs';
 import { localEmbed, cosineSimilarity } from '../src/providers/embeddings.mjs';
+import { TOOLS } from '../src/agent/tools.mjs';
 
 async function withMemory(fn, configOverrides = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-mem-'));
@@ -276,5 +277,29 @@ test('summarize returns model summary text', async () => {
       { role: 'assistant', content: 'Noted' },
     ]);
     assert.equal(summary, 'They discussed tea.');
+  });
+});
+
+test('remember tool reports success for duplicates instead of failure', async () => {
+  await withMemory(async ({ store, config }) => {
+    const memory = new MemoryService({ store, config });
+    const ctx = { memory, store, config };
+    const first = await TOOLS.remember.execute(
+      { text: 'Owner loves synthwave music.', kind: 'preference' },
+      ctx,
+    );
+    assert.equal(first.saved, true);
+    assert.equal(first.duplicate, false);
+    const second = await TOOLS.remember.execute(
+      { text: 'Owner loves synthwave music.', kind: 'preference' },
+      ctx,
+    );
+    assert.equal(second.saved, true);
+    assert.equal(second.duplicate, true);
+    assert.equal(second.alreadyKnown, true);
+    assert.ok(
+      !('embedding' in store.listFacts()[0]),
+      'embeddings are not exposed in fact listings',
+    );
   });
 });

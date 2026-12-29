@@ -238,16 +238,26 @@ export class Store {
         'INSERT INTO facts (text, kind, created_at, last_used, value, pinned) VALUES (?, ?, ?, ?, ?, ?)',
       )
       .run(text, kind, now, now, value, pinned ? 1 : 0);
-    return plain(this.db.prepare('SELECT * FROM facts WHERE id = ?').get(result.lastInsertRowid));
+    return this.getFact(result.lastInsertRowid);
   }
 
   getFact(id) {
-    return plain(this.db.prepare('SELECT * FROM facts WHERE id = ?').get(Number(id)));
+    return plain(
+      this.db
+        .prepare(
+          'SELECT id, text, kind, created_at, last_used, value, pinned FROM facts WHERE id = ?',
+        )
+        .get(Number(id)),
+    );
   }
 
   listFacts(limit = 200) {
     return plainAll(
-      this.db.prepare('SELECT * FROM facts ORDER BY created_at DESC LIMIT ?').all(limit),
+      this.db
+        .prepare(
+          'SELECT id, text, kind, created_at, last_used, value, pinned FROM facts ORDER BY created_at DESC LIMIT ?',
+        )
+        .all(limit),
     );
   }
 
@@ -322,7 +332,7 @@ export class Store {
         pinned === undefined ? existing.pinned : pinned ? 1 : 0,
         Number(id),
       );
-    return plain(this.db.prepare('SELECT * FROM facts WHERE id = ?').get(Number(id)));
+    return this.getFact(id);
   }
 
   // ---- memory audit log + meta ----
@@ -434,7 +444,7 @@ export class Store {
       try {
         rows = this.db
           .prepare(
-            `SELECT f.*, bm25(facts_fts) AS score FROM facts_fts
+            `SELECT f.id, f.text, f.kind, f.created_at, f.last_used, f.value, f.pinned, bm25(facts_fts) AS score FROM facts_fts
              JOIN facts f ON f.id = facts_fts.rowid
              WHERE facts_fts MATCH ? ORDER BY score LIMIT ?`,
           )
@@ -446,7 +456,7 @@ export class Store {
     if (!rows.length && query?.trim()) {
       rows = this.db
         .prepare(
-          'SELECT *, 0 AS score FROM facts WHERE text LIKE ? ORDER BY created_at DESC LIMIT ?',
+          'SELECT id, text, kind, created_at, last_used, value, pinned, 0 AS score FROM facts WHERE text LIKE ? ORDER BY created_at DESC LIMIT ?',
         )
         .all(`%${query.trim().slice(0, 80)}%`, limit);
     }
