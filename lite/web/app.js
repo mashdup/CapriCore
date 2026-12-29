@@ -242,7 +242,12 @@ function decorateBubble(bubble, { role, messageId, text, time, isLast }) {
         // Clipboard unavailable.
       }
     });
-    if (isLast) addButton('Regenerate', 'Regenerate this reply', () => regenerateReply());
+    if (isLast) {
+      const regenerateButton = addButton('Regenerate', 'Regenerate this reply', () =>
+        regenerateReply(),
+      );
+      regenerateButton.classList.add('act-regenerate');
+    }
     if (messageId)
       addButton('Delete', 'Delete this message', () => deleteMessage(messageId, false));
   } else if (role === 'user' && messageId) {
@@ -250,6 +255,30 @@ function decorateBubble(bubble, { role, messageId, text, time, isLast }) {
     addButton('Delete', 'Delete from here', () => deleteMessage(messageId, true));
   }
   bubble.append(meta);
+}
+
+/** Moves the Regenerate action onto the latest assistant reply only. */
+function updateLastAssistantActions() {
+  const bubbles = [...els.transcript.querySelectorAll('.msg.assistant')];
+  const last = bubbles.at(-1);
+  for (const bubble of bubbles) {
+    if (bubble === last) continue;
+    for (const button of bubble.querySelectorAll('.act-regenerate')) button.remove();
+  }
+  if (!last || !bubbleText(last)?.textContent?.trim() || !last.dataset.messageId) return;
+  const meta = last.querySelector('.meta');
+  if (!meta || meta.querySelector('.act-regenerate')) return;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'ghost act-regenerate';
+  button.textContent = 'Regenerate';
+  button.title = 'Regenerate this reply';
+  button.addEventListener('click', () => regenerateReply());
+  const deleteButton = [...meta.querySelectorAll('button')].find(
+    (item) => item.textContent === 'Delete',
+  );
+  if (deleteButton) meta.insertBefore(button, deleteButton);
+  else meta.append(button);
 }
 
 function addBubble(role, text = '', { time, messageId, attachments } = {}) {
@@ -522,11 +551,11 @@ async function sendMessage(text) {
   autoResize();
   clearWelcome();
   triggerGlitch({ strength: 0.7 });
-  addBubble('user', value, { attachments });
-  await runChat({ text: value, regenerate: false, attachments });
+  const userBubble = addBubble('user', value, { attachments });
+  await runChat({ text: value, regenerate: false, attachments, userBubble });
 }
 
-async function runChat({ text, regenerate = false, attachments = [] }) {
+async function runChat({ text, regenerate = false, attachments = [], userBubble = null }) {
   if (state.busy) return;
   setBusy(true);
   clearWelcome();
@@ -568,6 +597,8 @@ async function runChat({ text, regenerate = false, attachments = [] }) {
     let buffer = '';
     let finalText = '';
     let mood = null;
+    let userMessage = null;
+    let doneMessage = null;
 
     while (true) {
       const { value: chunk, done } = await reader.read();
@@ -587,7 +618,9 @@ async function runChat({ text, regenerate = false, attachments = [] }) {
           } catch {
             continue;
           }
-          if (event.type === 'delta') {
+          if (event.type === 'user') {
+            userMessage = event.message ?? null;
+          } else if (event.type === 'delta') {
             if (!firstDelta) {
               firstDelta = true;
               typing.remove();
@@ -608,6 +641,7 @@ async function runChat({ text, regenerate = false, attachments = [] }) {
               toolChip.textContent = `${event.ok ? '✓' : '✕'} ${event.name}`;
             }
           } else if (event.type === 'done') {
+            doneMessage = event.message ?? null;
             finalText = event.message?.content ?? finalText;
             mood = event.mood ?? null;
             setMarkdown(assistantBody, finalText);
@@ -621,9 +655,30 @@ async function runChat({ text, regenerate = false, attachments = [] }) {
     typing.remove();
     setThinking(false);
     setMood(mood);
+    // Decorate the bubbles in place instead of re-rendering the transcript (which
+    // would reset scroll and visibly replay the whole conversation).
+    if (userBubble && userMessage) {
+      userBubble.dataset.messageId = String(userMessage.id);
+      decorateBubble(userBubble, {
+        role: 'user',
+        messageId: userMessage.id,
+        text: userMessage.content,
+        time: userMessage.created_at,
+        isLast: false,
+      });
+    }
+    if (doneMessage?.id) assistant.dataset.messageId = String(doneMessage.id);
+    decorateBubble(assistant, {
+      role: 'assistant',
+      messageId: doneMessage?.id,
+      text: finalText,
+      time: doneMessage?.created_at ?? Date.now(),
+      isLast: true,
+    });
+    updateLastAssistantActions();
     if (finalText && state.ttsOn) speak(finalText);
-    await loadSession(state.sessionId);
     await refreshSessions().catch(() => {});
+    scrollToBottom();
   } catch (error) {
     typing.remove();
     setThinking(false);
