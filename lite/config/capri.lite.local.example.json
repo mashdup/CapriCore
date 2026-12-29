@@ -1,0 +1,25 @@
+{
+  "llm": {
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": "sk-your-key-here",
+    "model": "gpt-4o-mini"
+  },
+  "stt": {
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": "sk-your-key-here",
+    "model": "whisper-1",
+    "language": ""
+  },
+  "tts": {
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": "sk-your-key-here",
+    "model": "tts-1",
+    "voice": "nova",
+    "format": "wav"
+  },
+  "embeddings": {
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": "sk-your-key-here",
+    "model": "text-embedding-3-small"
+  }
+}

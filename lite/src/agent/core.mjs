@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import { chat } from '../providers/llm.mjs';
+import { openAiTools, executeTool, TOOLS, isToolAvailable } from './tools.mjs';
+import { buildSystemPrompt } from './prompt.mjs';
+import { MemoryService } from '../memory.mjs';
+import {
+  readPersonality,
+  savePersonality,
+  resetPersonality,
+  defaultPersonality,
+} from '../character/personality.mjs';
+import {
+  readCommunicationStyle,
+  saveCommunicationStyle,
+  COMMUNICATION_STYLES,
+  STYLE_IDS,
+} from '../character/communication.mjs';
+
+const MOOD_TAG = /^\s*\[mood:([a-z]+)\]\s*/i;
+const BARE_MOOD_TAG = /^\s*\[([a-z]+)\]\s*/i;
+const KNOWN_MOODS = new Set([
+  'happy',
+  'playful',
+  'curious',
+  'surprised',
+  'sad',
+  'sleepy',
+  'excited',
+  'shy',
+  'laughing',
+  'calm',
+  'wink',
+  'skeptical',
+  'neutral',
+]);
+const DEFAULT_CONTEXT = {
+  maxHistoryMessages: 24,
+  maxContextChars: 24000,
+  keepRecentMessages: 8,
+  summarize: true,
+};
+
+function stripMoodTag(text) {
+  const explicit = MOOD_TAG.exec(text);
+  if (explicit) return { mood: explicit[1].toLowerCase(), text: text.slice(explicit[0].length) };
+  const bare = BARE_MOOD_TAG.exec(text);
+  if (bare && KNOWN_MOODS.has(bare[1].toLowerCase()))
+    return { mood: bare[1].toLowerCase(), text: text.slice(bare[0].length) };
+  return { mood: null, text };
+}
+
+/** Builds the OpenAI message content, adding text/image attachments when present. */
+export function messageContentForLlm(message, { includeImages = false } = {}) {
+  const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+  if (!attachments.length) return message.content;
+  const textParts = [];
+  if (message.content) textParts.push(message.content);
+  const images = [];
+  for (const attachment of attachments) {
+    if (attachment.kind === 'image' && attachment.dataUrl) {
+      if (includeImages) images.push(attachment.dataUrl);
+      else textParts.push(`[image attached: ${attachment.name ?? 'image'}]`);
+    } else if (attachment.kind === 'text' && typeof attachment.text === 'string') {
+      textParts.push(`[Attachment: ${attachment.name ?? 'file'}]\n${attachment.text}`);
+    } else {
+      textParts.push(`[attachment: ${attachment.name ?? 'file'}]`);
+    }
+  }
+  const text = textParts.join('\n\n');
+  if (!images.length) return text;
+  return [
+    { type: 'text', text },
+    ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
+  ];
+}
+
+export class AgentCore {
+  constructor({ config, store, fetchImpl = fetch, personality, memory }) {
+    this.config = config;
+    this.store = store;
+    this.fetchImpl = fetchImpl;
+    this.personalityOverride = personality;
+    this.memory = memory ?? new MemoryService({ store, config, fetchImpl });
+  }
+
+  get maxIterations() {
+    return Math.max(1, this.config.tools?.maxIterations ?? 6);
+  }
+
+  get factoryFile() {
+    return this.config.personalityFile;
+  }
+
+  get characterId() {
+    return this.config.character?.id ?? 'capri';
+  }
+
+  get characterName() {
+    return this.config.character?.name ?? 'Capri';
+  }
+
+  /** Tool names enabled in config and currently permitted (e.g. shell/files). */
+  availableToolNames() {
+    return (this.config.tools?.enabled ?? [])
+      .filter((name) => Object.hasOwn(TOOLS, name))
+      .filter((name) => isToolAvailable(name, this.config));
+  }
+
+  /** Current personality, communication style and selectable style ids. */
+  characterInfo() {
+    return {
+      id: this.characterId,
+      name: this.characterName,
+      personality:
+        this.personalityOverride ??
+        readPersonality({ dataDir: this.config.dataDir, factoryFile: this.factoryFile }),
+      style: readCommunicationStyle(this.config.dataDir),
+      styles: STYLE_IDS.map((id) => ({ id, description: COMMUNICATION_STYLES[id] })),
+    };
+  }
+
+  setStyle(style) {
+    return saveCommunicationStyle(this.config.dataDir, style);
+  }
+
+  setPersonality(text) {
+    const value = savePersonality(
+      { dataDir: this.config.dataDir, factoryFile: this.factoryFile },
+      text,
+    );
+    this.personalityOverride = undefined;
+    return value;
+  }
+
+  resetPersonality() {
+    const value = resetPersonality({
+      dataDir: this.config.dataDir,
+      factoryFile: this.factoryFile,
+    });
+    this.personalityOverride = undefined;
+    return value.value ?? defaultPersonality(this.factoryFile);
+  }
+
+  async systemPrompt(text, sessionId) {
+    const personality =
+      this.personalityOverride ??
+      readPersonality({ dataDir: this.config.dataDir, factoryFile: this.factoryFile });
+    const style = readCommunicationStyle(this.config.dataDir);
+    const facts = text ? await this.memory.recall(text, 8) : [];
+    const summary = sessionId ? (this.store.getSummary(sessionId)?.content ?? null) : null;
+    return buildSystemPrompt({
+      personality,
+      style,
+      characterId: this.characterId,
+      characterName: this.characterName,
+      facts,
+      toolNames: this.availableToolNames(),
+      summary,
+    });
+  }
+
+  /**
+   * Builds the conversation history for the model, compacting older turns into
+   * a stored summary when the context budget is exceeded.
+   */
+  async buildHistory(sessionId) {
+    const context = { ...DEFAULT_CONTEXT, ...(this.config.context ?? {}) };
+    const maxMessages = Math.max(2, Number(context.maxHistoryMessages) || 24);
+    const maxChars = Math.max(1000, Number(context.maxContextChars) || 24000);
+    const keepRecent = Math.max(2, Number(context.keepRecentMessages) || 8);
+
+    const stored = this.store.messages(sessionId);
+    let summary = this.store.getSummary(sessionId);
+    let messages = summary
+      ? stored.filter((message) => message.id > summary.upto_id)
+      : stored.slice();
+
+    const totalChars = messages.reduce(
+      (sum, message) => sum + String(message.content ?? '').length,
+      0,
+    );
+    const overBudget = messages.length > maxMessages || totalChars > maxChars;
+
+    if (context.summarize !== false && overBudget && messages.length > keepRecent + 1) {
+      const older = messages.slice(0, messages.length - keepRecent);
+      const fresh = await this.memory.summarize(older);
+      if (fresh) {
+        const combined = summary?.content ? `${summary.content}\n${fresh}` : fresh;
+        summary = this.store.setSummary(sessionId, combined.slice(-4000), older.at(-1).id);
+        messages = messages.slice(-keepRecent);
+      } else {
+        messages = messages.slice(-Math.max(keepRecent, maxMessages));
+      }
+    } else if (messages.length > maxMessages) {
+      messages = messages.slice(-maxMessages);
+    }
+
+    // Include images only for the two most recent user messages that have them.
+    const imageAllowed = new Set();
+    for (let index = messages.length - 1; index >= 0 && imageAllowed.size < 2; index -= 1) {
+      const message = messages[index];
+      if (
+        message.role === 'user' &&
+        (message.attachments ?? []).some((a) => a.kind === 'image' && a.dataUrl)
+      )
+        imageAllowed.add(message.id);
+    }
+
+    const history = messages.map((message) => ({
+      role: message.role,
+      content: messageContentForLlm(message, { includeImages: imageAllowed.has(message.id) }),
+    }));
+    return { history, summary: summary?.content ?? null };
+  }
+
+  /**
+   * Runs one conversational turn.
+   */
+  async runTurn({
+    sessionId = 'default',
+    text,
+    emit = () => {},
+    signal,
+    appendUser = true,
+    attachments = [],
+  }) {
+    const cleanText = String(text ?? '').trim();
+    if (appendUser && !cleanText && !(Array.isArray(attachments) && attachments.length))
+      throw new Error('Message text is required.');
+
+    this.store.ensureSession({
+      id: sessionId,
+      title: this.characterName,
+      character: this.characterId,
+    });
+
+    let promptText = cleanText;
+    if (appendUser) {
+      const userMessage = this.store.addMessage(
+        sessionId,
+        'user',
+        cleanText,
+        Array.isArray(attachments) ? attachments : [],
+      );
+      emit({ type: 'user', message: userMessage });
+    } else {
+      // Regenerate: drop the trailing assistant reply and reuse the last user turn.
+      this.store.deleteTrailingAssistant(sessionId);
+      const lastUser = this.store.lastUserMessage(sessionId);
+      if (!lastUser) throw new Error('Nothing to regenerate.');
+      promptText = lastUser.content;
+    }
+
+    const { history } = await this.buildHistory(sessionId);
+    const system = await this.systemPrompt(promptText, sessionId);
+    const messages = [{ role: 'system', content: system }, ...history];
+    const tools = openAiTools(this.availableToolNames(), this.config);
+    const ctx = { store: this.store, config: this.config, sessionId, memory: this.memory };
+
+    let finalText = '';
+    let mood = null;
+    let usage = null;
+    let streamed = '';
+    let aborted = false;
+
+    const onDelta = (delta) => {
+      streamed += delta;
+      emit({ type: 'delta', text: delta });
+    };
+
+    try {
+      for (let iteration = 0; iteration < this.maxIterations; iteration += 1) {
+        signal?.throwIfAborted();
+        const response = await chat({
+          config: this.config.llm,
+          messages,
+          tools: tools.length ? tools : undefined,
+          signal,
+          fetchImpl: this.fetchImpl,
+          onDelta,
+        });
+        usage = response.usage ?? usage;
+
+        if (!response.toolCalls.length) {
+          finalText = response.content;
+          break;
+        }
+
+        messages.push({
+          role: 'assistant',
+          content: response.content || null,
+          tool_calls: response.toolCalls.map((call) => ({
+            id: call.id,
+            type: 'function',
+            function: { name: call.name, arguments: call.arguments },
+          })),
+        });
+
+        for (const call of response.toolCalls) {
+          emit({ type: 'tool', name: call.name, status: 'start' });
+          const outcome = await executeTool(call.name, call.arguments, ctx);
+          emit({ type: 'tool', name: call.name, status: 'done', ok: !outcome.error });
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: JSON.stringify(outcome.error ? { error: outcome.error } : outcome.result),
+          });
+        }
+
+        if (iteration === this.maxIterations - 1) {
+          const closing = await chat({
+            config: this.config.llm,
+            messages,
+            signal,
+            fetchImpl: this.fetchImpl,
+            onDelta,
+          });
+          finalText = closing.content;
+          usage = closing.usage ?? usage;
+        }
+      }
+    } catch (error) {
+      // A client-side stop aborts the request; timeouts and real errors still propagate.
+      if (error?.name !== 'AbortError' && error?.code !== 'ABORT_ERR') throw error;
+      aborted = true;
+    }
+
+    if (aborted) {
+      const partial = stripMoodTag(streamed);
+      const storedPartial = partial.text.trim();
+      if (!storedPartial) return { text: '', mood: partial.mood, aborted: true };
+      const assistantMessage = this.store.addMessage(sessionId, 'assistant', storedPartial);
+      return { text: storedPartial, mood: partial.mood, message: assistantMessage, aborted: true };
+    }
+
+    const parsed = stripMoodTag(finalText);
+    mood = parsed.mood;
+    const stored = parsed.text.trim();
+    const assistantMessage = this.store.addMessage(sessionId, 'assistant', stored);
+
+    // Auto-extract durable facts in the background when enabled.
+    if (this.config.memory?.autoExtract === true) {
+      void this.memory.extractAndStore(promptText, stored).catch(() => {});
+    }
+
+    emit({ type: 'done', message: assistantMessage, mood, usage });
+    return { text: stored, mood, message: assistantMessage, usage };
+  }
+}

@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const LITE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+const trimSlash = (value) => String(value ?? '').replace(/\/+$/, '');
+
+function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function env(value) {
+  const text = process.env[value];
+  return typeof text === 'string' && text.trim() ? text.trim() : undefined;
+}
+
+/**
+ * Loads defaults, an optional local override file and environment overrides.
+ * Local overrides live in config/capri.lite.local.json (never committed).
+ */
+export function loadConfig({ configPath } = {}) {
+  const file =
+    configPath ?? env('CAPRI_LITE_CONFIG') ?? path.join(LITE_ROOT, 'config/capri.lite.json');
+  const defaults = readJson(path.join(LITE_ROOT, 'config/capri.lite.json'));
+  const base = readJson(file);
+  const localFile = path.join(LITE_ROOT, 'config/capri.lite.local.json');
+  const local = existsSync(localFile) ? readJson(localFile) : {};
+
+  const merged = deepMerge(deepMerge(defaults, base), local);
+
+  // Environment overrides (highest priority).
+  const llm = merged.llm ?? (merged.llm = {});
+  const stt = merged.stt ?? (merged.stt = {});
+  const tts = merged.tts ?? (merged.tts = {});
+  const server = merged.server ?? (merged.server = {});
+
+  if (env('CAPRI_LITE_LLM_URL')) llm.baseUrl = env('CAPRI_LITE_LLM_URL');
+  if (env('CAPRI_LITE_LLM_MODEL')) llm.model = env('CAPRI_LITE_LLM_MODEL');
+  if (env('CAPRI_LITE_LLM_KEY')) llm.apiKey = env('CAPRI_LITE_LLM_KEY');
+  if (env('CAPRI_LITE_STT_URL')) stt.baseUrl = env('CAPRI_LITE_STT_URL');
+  if (env('CAPRI_LITE_STT_KEY')) stt.apiKey = env('CAPRI_LITE_STT_KEY');
+  if (env('CAPRI_LITE_TTS_URL')) tts.baseUrl = env('CAPRI_LITE_TTS_URL');
+  if (env('CAPRI_LITE_TTS_KEY')) tts.apiKey = env('CAPRI_LITE_TTS_KEY');
+  if (env('CAPRI_LITE_TTS_VOICE')) tts.voice = env('CAPRI_LITE_TTS_VOICE');
+  if (env('CAPRI_LITE_PORT')) server.port = Number(env('CAPRI_LITE_PORT'));
+  if (env('CAPRI_LITE_HOST')) server.host = env('CAPRI_LITE_HOST');
+  const embeddings = merged.embeddings ?? (merged.embeddings = {});
+  if (env('CAPRI_LITE_EMBED_URL')) embeddings.baseUrl = env('CAPRI_LITE_EMBED_URL');
+  if (env('CAPRI_LITE_EMBED_KEY')) embeddings.apiKey = env('CAPRI_LITE_EMBED_KEY');
+  if (env('CAPRI_LITE_EMBED_MODEL')) embeddings.model = env('CAPRI_LITE_EMBED_MODEL');
+  if (env('CAPRI_LITE_SHELL') === '1') {
+    const tools = merged.tools ?? (merged.tools = {});
+    if (!Array.isArray(tools.enabled)) tools.enabled = [];
+    if (!tools.enabled.includes('shell')) tools.enabled.push('shell');
+  }
+
+  // Generic OpenAI credentials as a fallback ("just add API credentials").
+  if (!llm.apiKey && env('OPENAI_API_KEY')) llm.apiKey = env('OPENAI_API_KEY');
+  if (!llm.baseUrl && env('OPENAI_BASE_URL')) llm.baseUrl = env('OPENAI_BASE_URL');
+
+  llm.baseUrl = trimSlash(llm.baseUrl);
+  stt.baseUrl = trimSlash(stt.baseUrl);
+  tts.baseUrl = trimSlash(tts.baseUrl);
+  if (embeddings.baseUrl) embeddings.baseUrl = trimSlash(embeddings.baseUrl);
+
+  // Normalise structured settings so tools can rely on their shapes.
+  merged.files = { allowedDirs: [], ...(merged.files ?? {}) };
+  if (!Array.isArray(merged.files.allowedDirs))
+    merged.files.allowedDirs = String(merged.files.allowedDirs ?? '')
+      .split(/[\n,]/)
+      .map((dir) => dir.trim())
+      .filter(Boolean);
+  merged.shell = { cwd: '', allowedCommands: [], timeoutMs: 15000, ...(merged.shell ?? {}) };
+  if (!Array.isArray(merged.shell.allowedCommands))
+    merged.shell.allowedCommands = String(merged.shell.allowedCommands ?? '')
+      .split(/[\n,]/)
+      .map((cmd) => cmd.trim())
+      .filter(Boolean);
+  merged.memory = { autoExtract: true, semanticRecall: true, ...(merged.memory ?? {}) };
+  merged.context = {
+    maxHistoryMessages: 24,
+    maxContextChars: 24000,
+    keepRecentMessages: 8,
+    summarize: true,
+    ...(merged.context ?? {}),
+  };
+
+  if (!Number.isInteger(server.port) || server.port < 1 || server.port > 65535)
+    throw new Error('server.port must be a valid TCP port.');
+
+  const dataDir = path.resolve(LITE_ROOT, merged.storage?.dir ?? 'data');
+  const personalityFile = path.resolve(
+    LITE_ROOT,
+    merged.personalityFile ?? '../config/workspace/PERSONALITY.md',
+  );
+
+  return {
+    ...merged,
+    configPath: file,
+    dataDir,
+    personalityFile,
+  };
+}
+
+/** Config safe to send to the browser: never includes credentials. */
+export function publicConfig(config) {
+  return {
+    server: { host: config.server.host, port: config.server.port },
+    llm: {
+      baseUrl: config.llm.baseUrl,
+      model: config.llm.model,
+      hasApiKey: Boolean(config.llm.apiKey),
+    },
+    stt: {
+      baseUrl: config.stt.baseUrl,
+      model: config.stt.model,
+      language: config.stt.language,
+      hasApiKey: Boolean(config.stt.apiKey),
+    },
+    tts: {
+      baseUrl: config.tts.baseUrl,
+      voice: config.tts.voice,
+      format: config.tts.format,
+      hasApiKey: Boolean(config.tts.apiKey),
+    },
+    character: config.character,
+    tools: {
+      ...config.tools,
+      shellAvailable: config.shell?.enabled === true,
+      fileAccessConfigured: (config.files?.allowedDirs ?? []).length > 0,
+    },
+    files: { allowedDirs: config.files?.allowedDirs ?? [] },
+    shell: { cwd: config.shell?.cwd ?? '' },
+    memory: { autoExtract: config.memory?.autoExtract !== false },
+    embeddings: {
+      baseUrl: config.embeddings?.baseUrl ?? '',
+      model: config.embeddings?.model ?? '',
+      hasApiKey: Boolean(config.embeddings?.apiKey),
+      configured: Boolean(config.embeddings?.baseUrl && config.embeddings?.model),
+    },
+    context: config.context,
+  };
+}
+
+function isPlain(value) {
+  return value && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function deepMerge(a, b) {
+  if (!isPlain(a) || !isPlain(b)) return b === undefined ? a : b;
+  const out = { ...a };
+  for (const [key, value] of Object.entries(b)) {
+    out[key] = isPlain(value) && isPlain(a[key]) ? deepMerge(a[key], value) : value;
+  }
+  return out;
+}
+
+export const LOCAL_CONFIG_FILE = path.join(LITE_ROOT, 'config/capri.lite.local.json');
+
+/** Merge a patch into the local override file (never committed). */
+export function saveLocalOverrides(patch, { file = LOCAL_CONFIG_FILE } = {}) {
+  const current = existsSync(file) ? readJson(file) : {};
+  const merged = deepMerge(current, patch);
+  writeFileSync(file, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
+  return merged;
+}
+
+const invalid = (message) => Object.assign(new Error(message), { status: 400 });
+
+function validUrl(value, label) {
+  let url;
+  try {
+    url = new URL(String(value));
+  } catch {
+    throw invalid(`${label} must be a valid URL.`);
+  }
+  if (!['http:', 'https:'].includes(url.protocol))
+    throw invalid(`${label} must use http or https.`);
+  return trimSlash(String(value));
+}
+
+/**
+ * Validates a partial settings patch and applies it to the live config object.
+ * Returns only the accepted keys so the caller can persist them.
+ */
+export function applyConfigPatch(config, patch) {
+  const applied = {};
+  const set = (section, key, value) => {
+    applied[section] ??= {};
+    applied[section][key] = value;
+    config[section][key] = value;
+  };
+
+  const validKey = (value, label) => {
+    const key = String(value ?? '').trim();
+    if (key.length > 500) throw invalid(`${label} API key is too long.`);
+    return key;
+  };
+  if (patch?.llm) {
+    if (patch.llm.baseUrl !== undefined)
+      set('llm', 'baseUrl', validUrl(patch.llm.baseUrl, 'LLM endpoint'));
+    if (patch.llm.model !== undefined) {
+      const model = String(patch.llm.model).trim();
+      if (!model || model.length > 200) throw invalid('LLM model must be 1–200 characters.');
+      set('llm', 'model', model);
+    }
+    if (patch.llm.apiKey !== undefined) set('llm', 'apiKey', validKey(patch.llm.apiKey, 'LLM'));
+  }
+  if (patch?.stt) {
+    if (patch.stt.baseUrl !== undefined)
+      set('stt', 'baseUrl', validUrl(patch.stt.baseUrl, 'STT endpoint'));
+    if (patch.stt.model !== undefined)
+      set('stt', 'model', String(patch.stt.model).trim().slice(0, 200));
+    if (patch.stt.language !== undefined)
+      set('stt', 'language', String(patch.stt.language).trim().slice(0, 20));
+    if (patch.stt.apiKey !== undefined) set('stt', 'apiKey', validKey(patch.stt.apiKey, 'STT'));
+  }
+  if (patch?.tts) {
+    if (patch.tts.baseUrl !== undefined)
+      set('tts', 'baseUrl', validUrl(patch.tts.baseUrl, 'TTS endpoint'));
+    if (patch.tts.voice !== undefined) {
+      const voice = String(patch.tts.voice).trim();
+      if (!voice || voice.length > 200) throw invalid('TTS voice must be 1–200 characters.');
+      set('tts', 'voice', voice);
+    }
+    if (patch.tts.format !== undefined) {
+      const format = String(patch.tts.format).trim().toLowerCase();
+      if (!['wav', 'pcm', 'mp3', 'opus'].includes(format)) throw invalid('Unsupported TTS format.');
+      set('tts', 'format', format);
+    }
+    if (patch.tts.apiKey !== undefined) set('tts', 'apiKey', validKey(patch.tts.apiKey, 'TTS'));
+  }
+  if (patch?.embeddings) {
+    if (patch.embeddings.baseUrl !== undefined) {
+      const raw = String(patch.embeddings.baseUrl ?? '').trim();
+      set('embeddings', 'baseUrl', raw ? validUrl(raw, 'Embeddings endpoint') : '');
+    }
+    if (patch.embeddings.model !== undefined) {
+      const model = String(patch.embeddings.model ?? '').trim();
+      if (model.length > 200) throw invalid('Embeddings model is too long.');
+      set('embeddings', 'model', model);
+    }
+    if (patch.embeddings.apiKey !== undefined)
+      set('embeddings', 'apiKey', validKey(patch.embeddings.apiKey, 'Embeddings'));
+  }
+  if (patch?.files) {
+    if (patch.files.allowedDirs !== undefined) {
+      const raw = Array.isArray(patch.files.allowedDirs)
+        ? patch.files.allowedDirs
+        : String(patch.files.allowedDirs ?? '').split(/[\n,]/);
+      const dirs = raw.map((dir) => String(dir ?? '').trim()).filter(Boolean);
+      if (dirs.length > 20) throw invalid('Too many allowed folders (max 20).');
+      if (dirs.some((dir) => dir.length > 500)) throw invalid('Folder path is too long.');
+      config.files = { ...(config.files ?? {}), allowedDirs: dirs };
+      applied.files = { allowedDirs: dirs };
+    }
+  }
+  if (patch?.shell) {
+    if (patch.shell.cwd !== undefined) {
+      const cwd = String(patch.shell.cwd ?? '')
+        .trim()
+        .slice(0, 500);
+      config.shell = { ...(config.shell ?? {}), cwd };
+      applied.shell = { ...(applied.shell ?? {}), cwd };
+    }
+    if (patch.shell.allowedCommands !== undefined) {
+      const raw = Array.isArray(patch.shell.allowedCommands)
+        ? patch.shell.allowedCommands
+        : String(patch.shell.allowedCommands ?? '').split(/[\n,]/);
+      const commands = raw
+        .map((cmd) => String(cmd ?? '').trim())
+        .filter(Boolean)
+        .slice(0, 50);
+      config.shell = { ...(config.shell ?? {}), allowedCommands: commands };
+      applied.shell = { ...(applied.shell ?? {}), allowedCommands: commands };
+    }
+  }
+  if (patch?.tools) {
+    if (patch.tools.enabled !== undefined) {
+      const list = Array.isArray(patch.tools.enabled) ? patch.tools.enabled : [];
+      const enabled = [
+        ...new Set(
+          list
+            .map((name) => String(name ?? '').trim())
+            .filter((name) => /^[a-z][a-z0-9_]{0,39}$/.test(name)),
+        ),
+      ].slice(0, 40);
+      config.tools = { ...(config.tools ?? {}), enabled };
+      applied.tools = { enabled };
+    }
+  }
+  if (patch?.memory) {
+    if (patch.memory.autoExtract !== undefined) {
+      const autoExtract = patch.memory.autoExtract === true;
+      config.memory = { ...(config.memory ?? {}), autoExtract };
+      applied.memory = { ...(applied.memory ?? {}), autoExtract };
+    }
+    if (patch.memory.semanticRecall !== undefined) {
+      const semanticRecall = patch.memory.semanticRecall === true;
+      config.memory = { ...(config.memory ?? {}), semanticRecall };
+      applied.memory = { ...(applied.memory ?? {}), semanticRecall };
+    }
+  }
+  return applied;
+}

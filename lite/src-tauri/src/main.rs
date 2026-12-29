@@ -1,0 +1,398 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::fs;
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
+
+struct CoreProcess(Mutex<Option<Child>>);
+struct PinState(AtomicBool);
+
+fn port_open(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+fn wait_for_port(port: u16, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if port_open(port) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    false
+}
+
+fn lite_root() -> PathBuf {
+    if let Ok(root) = std::env::var("CAPRI_LITE_ROOT") {
+        return PathBuf::from(root);
+    }
+    // Development layout: <lite>/src-tauri -> <lite>.
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(parent) = manifest.parent() {
+        if parent.join("src/index.mjs").exists() {
+            return parent.to_path_buf();
+        }
+    }
+    // Production fallback: alongside the executable.
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn start_core(port: u16) -> Option<Child> {
+    if port_open(port) {
+        // A core is already running on this port; do not own it.
+        return None;
+    }
+    let root = lite_root();
+    let entry = root.join("src/index.mjs");
+    if !entry.exists() {
+        eprintln!("Capri Lite core not found at {}", entry.display());
+        return None;
+    }
+    let node = std::env::var("CAPRI_LITE_NODE").unwrap_or_else(|_| "node".to_string());
+    let child = Command::new(node)
+        .arg(&entry)
+        .current_dir(&root)
+        .env("CAPRI_LITE_PORT", port.to_string())
+        .env("CAPRI_LITE_LIFELINE", "stdin")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|error| eprintln!("Failed to launch Node core: {error}"))
+        .ok();
+    if child.is_some() {
+        wait_for_port(port, Duration::from_secs(20));
+    }
+    child
+}
+
+fn state_file(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|dir| dir.join("window-state.json"))
+}
+
+fn read_state(app: &AppHandle) -> serde_json::Value {
+    state_file(app)
+        .and_then(|file| fs::read_to_string(file).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn show_chat(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn toggle_pet(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("pet") {
+        if window.is_visible().unwrap_or(false) {
+            let _ = window.hide();
+        } else {
+            let _ = window.show();
+        }
+    }
+}
+
+#[tauri::command]
+fn open_chat(app: AppHandle) {
+    show_chat(&app);
+}
+
+#[tauri::command]
+fn start_drag(window: WebviewWindow) {
+    let _ = window.start_dragging();
+}
+
+#[tauri::command]
+fn set_pin(app: AppHandle, state: State<PinState>, enabled: bool) -> bool {
+    state.0.store(enabled, Ordering::Relaxed);
+    if let Some(window) = app.get_webview_window("pet") {
+        let _ = window.set_always_on_top(enabled);
+    }
+    enabled
+}
+
+#[tauri::command]
+fn toggle_pin(app: AppHandle, state: State<PinState>) -> bool {
+    let next = !state.0.load(Ordering::Relaxed);
+    set_pin(app, state, next)
+}
+
+#[tauri::command]
+fn pin_state(state: State<PinState>) -> bool {
+    state.0.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn hide_pet(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("pet") {
+        let _ = window.hide();
+    }
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn minimize_window(window: WebviewWindow) {
+    let _ = window.minimize();
+}
+
+#[tauri::command]
+fn toggle_maximize(window: WebviewWindow) {
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    } else {
+        let _ = window.maximize();
+    }
+}
+
+#[tauri::command]
+fn hide_window(window: WebviewWindow) {
+    let _ = window.hide();
+}
+
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let lower = url.to_lowercase();
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:"))
+    {
+        return Err("Unsupported URL scheme".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg(format!("start \"\" \"{}\"", url.replace('"', "%22")))
+            .spawn()
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn main() {
+    let port: u16 = std::env::var("CAPRI_LITE_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8765);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_chat(app);
+        }))
+        .invoke_handler(tauri::generate_handler![
+            open_chat,
+            start_drag,
+            set_pin,
+            toggle_pin,
+            pin_state,
+            hide_pet,
+            quit_app,
+            minimize_window,
+            toggle_maximize,
+            hide_window,
+            open_external
+        ])
+        .setup(move |app| {
+            let child = start_core(port);
+            app.manage(CoreProcess(Mutex::new(child)));
+
+            let saved = read_state(app.handle());
+            let pinned = saved
+                .get("petAlwaysOnTop")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true);
+            app.manage(PinState(AtomicBool::new(pinned)));
+
+            let api_script = format!("window.__CAPRI_API = 'http://127.0.0.1:{port}';");
+
+            // Main chat window.
+            let main_window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("Capri Lite")
+                    .inner_size(920.0, 780.0)
+                    .min_inner_size(560.0, 480.0)
+                    .decorations(false)
+                    .shadow(false)
+                    .initialization_script(&api_script)
+                    .build()?;
+
+            // Closing the chat hides it to the tray instead of quitting.
+            let main_for_close = main_window.clone();
+            main_window.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = main_for_close.hide();
+                }
+            });
+
+            // Frameless, transparent, always-on-top desktop character.
+            let pet_window = WebviewWindowBuilder::new(app, "pet", WebviewUrl::App("pet.html".into()))
+                .title("Capri")
+                .inner_size(230.0, 310.0)
+                .min_inner_size(140.0, 190.0)
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .no_redirection_bitmap(true)
+                .always_on_top(pinned)
+                .skip_taskbar(true)
+                .resizable(false)
+                .focused(false)
+                .initialization_script(&api_script)
+                .build()?;
+
+            // Restore the saved pet geometry when it still lands on a monitor.
+            if let Some(geometry) = saved.get("pet") {
+                if let (Some(width), Some(height)) = (
+                    geometry.get("width").and_then(|v| v.as_u64()),
+                    geometry.get("height").and_then(|v| v.as_u64()),
+                ) {
+                    let _ = pet_window.set_size(PhysicalSize::new(width as u32, height as u32));
+                }
+                if let (Some(x), Some(y)) = (
+                    geometry.get("x").and_then(|v| v.as_i64()),
+                    geometry.get("y").and_then(|v| v.as_i64()),
+                ) {
+                    let x = x as i32;
+                    let y = y as i32;
+                    let on_screen = pet_window
+                        .available_monitors()
+                        .map(|monitors| {
+                            monitors.iter().any(|monitor| {
+                                let position = monitor.position();
+                                let size = monitor.size();
+                                x >= position.x - 60
+                                    && y >= position.y - 60
+                                    && x < position.x + size.width as i32
+                                    && y < position.y + size.height as i32
+                            })
+                        })
+                        .unwrap_or(false);
+                    if on_screen {
+                        let _ = pet_window.set_position(PhysicalPosition::new(x, y));
+                    }
+                }
+            }
+
+            // Persist the pet window position/size (debounced by change detection).
+            let save_handle = app.handle().clone();
+            thread::spawn(move || {
+                let mut last = String::new();
+                loop {
+                    thread::sleep(Duration::from_millis(900));
+                    let Some(window) = save_handle.get_webview_window("pet") else {
+                        break;
+                    };
+                    let (Ok(position), Ok(size)) = (window.outer_position(), window.outer_size())
+                    else {
+                        continue;
+                    };
+                    let pinned = save_handle
+                        .try_state::<PinState>()
+                        .map(|state| state.0.load(Ordering::Relaxed))
+                        .unwrap_or(true);
+                    let payload = serde_json::json!({
+                        "pet": {
+                            "x": position.x,
+                            "y": position.y,
+                            "width": size.width,
+                            "height": size.height
+                        },
+                        "petAlwaysOnTop": pinned
+                    });
+                    let text = payload.to_string();
+                    if text == last {
+                        continue;
+                    }
+                    if let Some(file) = state_file(&save_handle) {
+                        if let Some(parent) = file.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if fs::write(&file, &text).is_ok() {
+                            last = text;
+                        }
+                    }
+                }
+            });
+
+            // Tray icon + menu.
+            let open_item = MenuItem::with_id(app, "open", "Open chat", true, None::<&str>)?;
+            let pet_item =
+                MenuItem::with_id(app, "toggle_pet", "Show / hide character", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_item, &pet_item, &quit_item])?;
+            if let Some(icon) = app.default_window_icon().cloned() {
+                TrayIconBuilder::new()
+                    .icon(icon)
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id().as_ref() {
+                        "open" => show_chat(app),
+                        "toggle_pet" => toggle_pet(app),
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            show_chat(tray.app_handle());
+                        }
+                    })
+                    .build(app)?;
+            }
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Capri Lite")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<CoreProcess>() {
+                    if let Ok(mut guard) = state.0.lock() {
+                        if let Some(mut child) = guard.take() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                    }
+                }
+            }
+        });
+}

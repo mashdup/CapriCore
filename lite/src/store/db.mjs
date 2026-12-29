@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+
+const plain = (row) => (row ? { ...row } : row);
+const plainAll = (rows) => rows.map((row) => ({ ...row }));
+
+function hydrateMessage(row) {
+  if (!row) return row;
+  const message = { ...row };
+  if (typeof message.attachments === 'string') {
+    try {
+      message.attachments = JSON.parse(message.attachments);
+    } catch {
+      message.attachments = [];
+    }
+  }
+  if (!Array.isArray(message.attachments)) message.attachments = [];
+  return message;
+}
+
+function ensureColumn(db, table, column, definition) {
+  const columns = db
+    .prepare(`PRAGMA table_info(${table})`)
+    .all()
+    .map((row) => row.name);
+  if (!columns.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  character TEXT NOT NULL DEFAULT 'capri',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, id);
+CREATE TABLE IF NOT EXISTS facts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  text TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'fact',
+  created_at INTEGER NOT NULL,
+  last_used INTEGER NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(text, content='facts', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS facts_ai AFTER INSERT ON facts BEGIN
+  INSERT INTO facts_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
+  INSERT INTO facts_fts(facts_fts, rowid, text) VALUES('delete', old.id, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE ON facts BEGIN
+  INSERT INTO facts_fts(facts_fts, rowid, text) VALUES('delete', old.id, old.text);
+  INSERT INTO facts_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TABLE IF NOT EXISTS session_summaries (
+  session_id TEXT PRIMARY KEY,
+  content TEXT NOT NULL,
+  upto_id INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;
+
+function ftsQuery(text) {
+  const tokens = String(text ?? '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter((token) => token.length >= 2)
+    .slice(0, 12);
+  if (!tokens.length) return null;
+  return tokens.map((token) => `"${token}"*`).join(' OR ');
+}
+
+export class Store {
+  constructor(dataDir) {
+    mkdirSync(dataDir, { recursive: true });
+    this.file = path.join(dataDir, 'capri.sqlite');
+    this.db = new DatabaseSync(this.file);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec(SCHEMA);
+    ensureColumn(this.db, 'facts', 'embedding', 'BLOB');
+    ensureColumn(this.db, 'messages', 'attachments', 'TEXT');
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  // ---- sessions ----
+  ensureSession({ id = 'default', title = 'Capri', character = 'capri' } = {}) {
+    const existing = this.session(id);
+    if (existing) return existing;
+    const now = Date.now();
+    this.db
+      .prepare(
+        'INSERT INTO sessions (id, title, character, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(id, title, character, now, now);
+    return this.session(id);
+  }
+
+  session(id) {
+    return plain(this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id));
+  }
+
+  listSessions() {
+    return plainAll(this.db.prepare('SELECT * FROM sessions ORDER BY updated_at DESC').all());
+  }
+
+  createSession({ id = randomUUID(), title = 'New chat', character = 'capri' } = {}) {
+    const now = Date.now();
+    this.db
+      .prepare(
+        'INSERT INTO sessions (id, title, character, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(id, title, character, now, now);
+    return this.session(id);
+  }
+
+  renameSession(id, title) {
+    this.db
+      .prepare('UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?')
+      .run(title, Date.now(), id);
+    return this.session(id);
+  }
+
+  deleteSession(id) {
+    this.db.prepare('DELETE FROM messages WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM session_summaries WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+  }
+
+  touchSession(id) {
+    this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(Date.now(), id);
+  }
+
+  messages(sessionId, limit = 200) {
+    const rows = this.db
+      .prepare(
+        'SELECT id, role, content, attachments, created_at FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?',
+      )
+      .all(sessionId, limit);
+    return rows.map(hydrateMessage).reverse();
+  }
+
+  addMessage(sessionId, role, content, attachments = null) {
+    const now = Date.now();
+    const serialized =
+      Array.isArray(attachments) && attachments.length ? JSON.stringify(attachments) : null;
+    const result = this.db
+      .prepare(
+        'INSERT INTO messages (session_id, role, content, attachments, created_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(sessionId, role, content, serialized, now);
+    this.touchSession(sessionId);
+    return hydrateMessage(
+      this.db
+        .prepare('SELECT id, role, content, attachments, created_at FROM messages WHERE id = ?')
+        .get(result.lastInsertRowid),
+    );
+  }
+
+  resetSession(id) {
+    this.db.prepare('DELETE FROM messages WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM session_summaries WHERE session_id = ?').run(id);
+    this.touchSession(id);
+  }
+
+  // ---- conversation summary (rolling compaction) ----
+  getSummary(sessionId) {
+    return plain(
+      this.db.prepare('SELECT * FROM session_summaries WHERE session_id = ?').get(sessionId),
+    );
+  }
+
+  setSummary(sessionId, content, uptoId) {
+    this.db
+      .prepare(
+        'INSERT INTO session_summaries (session_id, content, upto_id, updated_at) VALUES (?, ?, ?, ?) ' +
+          'ON CONFLICT(session_id) DO UPDATE SET content = excluded.content, upto_id = excluded.upto_id, updated_at = excluded.updated_at',
+      )
+      .run(sessionId, content, Number(uptoId), Date.now());
+    return this.getSummary(sessionId);
+  }
+
+  // ---- memory (facts) ----
+  addFact(text, kind = 'fact') {
+    const now = Date.now();
+    const result = this.db
+      .prepare('INSERT INTO facts (text, kind, created_at, last_used) VALUES (?, ?, ?, ?)')
+      .run(text, kind, now, now);
+    return plain(this.db.prepare('SELECT * FROM facts WHERE id = ?').get(result.lastInsertRowid));
+  }
+
+  listFacts(limit = 200) {
+    return plainAll(
+      this.db.prepare('SELECT * FROM facts ORDER BY created_at DESC LIMIT ?').all(limit),
+    );
+  }
+
+  deleteFact(id) {
+    const result = this.db.prepare('DELETE FROM facts WHERE id = ?').run(id);
+    return result.changes > 0;
+  }
+
+  updateFact(id, text, kind) {
+    const clean = String(text ?? '').trim();
+    if (!clean) throw new Error('Fact text is required.');
+    const existing = this.db.prepare('SELECT * FROM facts WHERE id = ?').get(Number(id));
+    if (!existing) return null;
+    this.db
+      .prepare('UPDATE facts SET text = ?, kind = ? WHERE id = ?')
+      .run(clean.slice(0, 500), String(kind || existing.kind).slice(0, 24), Number(id));
+    return plain(this.db.prepare('SELECT * FROM facts WHERE id = ?').get(Number(id)));
+  }
+
+  factExists(text) {
+    return Boolean(this.db.prepare('SELECT 1 AS x FROM facts WHERE text = ? LIMIT 1').get(text));
+  }
+
+  setFactEmbedding(id, buffer) {
+    this.db.prepare('UPDATE facts SET embedding = ? WHERE id = ?').run(buffer, Number(id));
+  }
+
+  factsWithEmbeddings() {
+    return plainAll(this.db.prepare('SELECT * FROM facts WHERE embedding IS NOT NULL').all());
+  }
+
+  factsMissingEmbeddings(limit = 100) {
+    return plainAll(
+      this.db.prepare('SELECT * FROM facts WHERE embedding IS NULL ORDER BY id LIMIT ?').all(limit),
+    );
+  }
+
+  // ---- message actions ----
+  deleteMessage(sessionId, messageId) {
+    const result = this.db
+      .prepare('DELETE FROM messages WHERE id = ? AND session_id = ?')
+      .run(Number(messageId), sessionId);
+    if (result.changes) this.touchSession(sessionId);
+    return result.changes > 0;
+  }
+
+  truncateMessages(sessionId, fromId) {
+    const result = this.db
+      .prepare('DELETE FROM messages WHERE session_id = ? AND id >= ?')
+      .run(sessionId, Number(fromId));
+    if (result.changes) this.touchSession(sessionId);
+    return result.changes;
+  }
+
+  deleteTrailingAssistant(sessionId) {
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE session_id = ? AND role = 'user'",
+      )
+      .get(sessionId);
+    const lastUserId = row?.id ?? 0;
+    const result = this.db
+      .prepare("DELETE FROM messages WHERE session_id = ? AND role = 'assistant' AND id > ?")
+      .run(sessionId, lastUserId);
+    return result.changes;
+  }
+
+  lastUserMessage(sessionId) {
+    return hydrateMessage(
+      this.db
+        .prepare(
+          "SELECT * FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1",
+        )
+        .get(sessionId),
+    );
+  }
+
+  recallFacts(query, limit = 8) {
+    const match = ftsQuery(query);
+    let rows = [];
+    if (match) {
+      try {
+        rows = this.db
+          .prepare(
+            `SELECT f.*, bm25(facts_fts) AS score FROM facts_fts
+             JOIN facts f ON f.id = facts_fts.rowid
+             WHERE facts_fts MATCH ? ORDER BY score LIMIT ?`,
+          )
+          .all(match, limit);
+      } catch {
+        rows = [];
+      }
+    }
+    if (!rows.length && query?.trim()) {
+      rows = this.db
+        .prepare(
+          'SELECT *, 0 AS score FROM facts WHERE text LIKE ? ORDER BY created_at DESC LIMIT ?',
+        )
+        .all(`%${query.trim().slice(0, 80)}%`, limit);
+    }
+    const result = plainAll(rows);
+    const now = Date.now();
+    for (const row of result) {
+      this.db.prepare('UPDATE facts SET last_used = ? WHERE id = ?').run(now, row.id);
+    }
+    return result;
+  }
+}

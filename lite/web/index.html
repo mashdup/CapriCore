@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Capri Lite</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand-block">
+          <div class="brand">CAPRI<span>LITE</span></div>
+          <div class="status-row" id="status-row">
+            <span class="dot" data-provider="llm" title="LLM"></span>
+            <span class="dot" data-provider="stt" title="Speech to text"></span>
+            <span class="dot" data-provider="tts" title="Text to speech"></span>
+            <span class="status-label" id="status-label">connecting…</span>
+          </div>
+        </div>
+        <div
+          id="style-chips"
+          class="style-chips"
+          role="group"
+          aria-label="Communication style"
+        ></div>
+        <div class="chat-actions">
+          <div class="frame select-frame">
+            <select id="session-select" title="Conversation"></select>
+          </div>
+          <button id="new-chat" class="ghost" title="New conversation">＋</button>
+          <button id="reset-chat" class="ghost" title="Clear this conversation">⟲</button>
+          <button id="toggle-memory" class="ghost" title="Memory">🧠</button>
+          <button id="toggle-settings" class="ghost" title="Settings">⚙</button>
+        </div>
+        <div class="window-controls">
+          <button id="win-min" class="ghost win-btn" type="button" title="Minimize">─</button>
+          <button id="win-max" class="ghost win-btn" type="button" title="Maximize">▢</button>
+          <button id="win-close" class="ghost win-btn close" type="button" title="Hide to tray">
+            ✕
+          </button>
+        </div>
+      </header>
+
+      <main id="transcript" class="transcript" aria-live="polite"></main>
+
+      <div id="attachment-tray" class="attachment-tray" hidden></div>
+      <footer class="composer">
+        <input
+          id="file-input"
+          type="file"
+          multiple
+          accept="image/*,.txt,.md,.json,.csv,.log"
+          hidden
+        />
+        <button id="attach" class="ghost" type="button" title="Attach image or text file">
+          📎
+        </button>
+        <button id="mic" class="mic" title="Talk to Capri">
+          <span class="mic-icon">🎙</span>
+          <span class="mic-label">Talk</span>
+        </button>
+        <div class="frame input-frame">
+          <textarea id="input" rows="1" placeholder="Message Capri…" autocomplete="off"></textarea>
+        </div>
+        <button id="toggle-tts" class="ghost" title="Speak replies">🔊</button>
+        <button id="stop" class="stop" title="Stop generating" hidden>Stop</button>
+        <button id="send" class="send" title="Send">Send</button>
+      </footer>
+    </div>
+
+    <aside id="memory-panel" class="panel" hidden>
+      <div class="panel-header">
+        <h2>Memory</h2>
+        <button class="ghost close-panel" data-close="memory-panel" title="Close">✕</button>
+      </div>
+      <form id="memory-form" class="memory-form">
+        <input id="memory-text" type="text" placeholder="Add a fact to remember…" maxlength="500" />
+        <button type="submit">Save</button>
+      </form>
+      <div class="memory-tools">
+        <input id="memory-search" type="search" placeholder="Search memory…" />
+        <button
+          id="memory-import"
+          type="button"
+          class="ghost"
+          title="Import from workspace USER.md / MEMORY.md"
+        >
+          Import
+        </button>
+      </div>
+      <span id="memory-status" class="personality-status"></span>
+      <ul id="memory-list" class="memory-list"></ul>
+    </aside>
+
+    <aside id="settings-panel" class="panel" hidden>
+      <div class="panel-header">
+        <h2>Settings</h2>
+        <button class="ghost close-panel" data-close="settings-panel" title="Close">✕</button>
+      </div>
+      <div class="panel-scroll">
+        <div id="settings-form" class="settings-form"></div>
+        <div class="settings-actions">
+          <button id="settings-save" type="button">Save settings</button>
+          <span id="settings-status" class="personality-status"></span>
+        </div>
+        <div id="settings-body" class="settings-body"></div>
+        <div class="personality-editor">
+          <label for="personality-text">Personality (PERSONALITY.md)</label>
+          <textarea id="personality-text" rows="10" spellcheck="false"></textarea>
+          <div class="personality-actions">
+            <button id="personality-save" type="button">Save personality</button>
+            <button id="personality-reset" type="button" class="ghost">Reset to default</button>
+          </div>
+          <span id="personality-status" class="personality-status"></span>
+        </div>
+        <p class="hint">
+          Saved to <code>lite/config/capri.lite.local.json</code>. API keys stay in config/env and
+          are never sent to the browser. Environment overrides: <code>CAPRI_LITE_LLM_URL</code>,
+          <code>CAPRI_LITE_LLM_KEY</code>, <code>CAPRI_LITE_STT_URL</code>,
+          <code>CAPRI_LITE_TTS_URL</code>.
+        </p>
+      </div>
+    </aside>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

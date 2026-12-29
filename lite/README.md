@@ -1,0 +1,275 @@
+# Capri Lite
+
+A lightweight rebuild of the CapriCore companion. It keeps the companion experience
+(character chat, streaming replies, memory, tool calling, voice in/out) while removing
+the heavy runtimes that made the original build a memory hog.
+
+## What was dropped and why
+
+| Original piece             | Size / cost                                                                      | Capri Lite replacement                                                                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Electron**               | Chromium multi-process baseline (~1.5–3 GB across renderers/GPU/utility)         | **Tauri 2** shell using the OS WebView (WebView2 on Windows), one window                                                                      |
+| **OpenClaw**               | 307 MB package, 68 dependencies, long-lived Node gateway + patched `dist/` files | **~600 lines** of plain Node: sessions + memory in SQLite, tool calling loop, OpenAI-compatible HTTP surface                                  |
+| **llama.cpp local model**  | model weights + KV cache in RAM/VRAM                                             | OpenAI-compatible **API** (defaults to `alfie.local:8080`, or any provider key)                                                               |
+| **Python speech venvs**    | PyTorch ASR/TTS stacks, 4–12 GB when voice is on                                 | HTTP **STT/TTS** (defaults to `alfie.local:8007` / `:8010`, or any OpenAI-compatible endpoint)                                                |
+| **OpenClaw plugin system** | 5 plugins, patched gateway, tool callbacks                                       | A built-in tool registry (`remember`, `recall`, `forget`, `get_time`, `calculator`, `web_search`, `http_get`, scoped `file_*`, gated `shell`) |
+
+No `node_modules` dependencies at all in the core — it uses Node 24 built-ins
+(`node:sqlite`, `node:http`, global `fetch`/`FormData`).
+
+## Architecture
+
+```
+┌─────────────────────────────┐      HTTP + SSE      ┌──────────────────────────┐
+│  Tauri 2 shell (WebView2)   │ ───────────────────▶ │  Capri Lite core (Node)  │
+│  web/ (vanilla JS/CSS/UI)   │ ◀─────────────────── │  src/index.mjs           │
+└─────────────────────────────┘                      │   • /api/chat (SSE)      │
+                                                     │   • /api/stt /api/tts    │
+                                                     │   • /api/sessions        │
+                                                     │   • /api/memory          │
+                                                     │  agent core + SQLite     │
+                                                     └───────────┬──────────────┘
+                                                                 │ OpenAI-compatible HTTP
+                                        ┌────────────────────────┼────────────────────────┐
+                                        ▼                        ▼                        ▼
+                                 LLM  alfie.local:8080    STT  alfie.local:8007    TTS  alfie.local:8010
+```
+
+The shell spawns the core as a child process with a stdin lifeline, so closing the
+shell (even a force-kill) shuts the core down cleanly.
+
+### Desktop shell (companion mode)
+
+The Tauri shell serves the UI itself and talks to the core API on `127.0.0.1`:
+
+- **Main chat window** — chat-only companion UI (no character copy). Closing it hides
+  it to the tray instead of quitting.
+- **Character window (`pet`)** — frameless, transparent, always-on-top, skip-taskbar.
+  Drag to move, click for a reaction, double-click (or the 💬 button) to open the chat.
+  Idle poses and sleep/wake run here. It also mirrors the conversation: the chat window
+  pushes mood/speaking to `PUT /api/character/state` and the pet polls it, so she reacts
+  with the matching expression and bounces while speaking.
+- **Tray icon** — Open chat / Show-hide character / Quit.
+- **Pet context menu** (right-click) — Open chat, toggle Always on top, Hide character, Quit.
+- **Settings → Window → Always on top** — same pin setting for the character window, reflected
+  in both places and persisted.
+- **Remembered geometry** — the pet's position, size and always-on-top setting persist in
+  `%APPDATA%/com.capricore.lite/window-state.json` and are restored on launch (when still
+  on a monitor).
+- **Single instance** — launching again focuses the running app instead of starting a
+  second core/window.
+
+The pet window is loaded from the bundled assets (`web/pet.html`) and uses Tauri
+commands (`open_chat`, `start_drag`, `toggle_pin`, `pin_state`, `hide_pet`, `quit_app`)
+plus the token-protected state endpoint.
+
+## Quick start
+
+```sh
+cd lite
+npm start            # starts the core on http://127.0.0.1:8765
+```
+
+Then open http://127.0.0.1:8765 in a browser, or run the desktop shell:
+
+```sh
+cd lite/src-tauri
+cargo build          # dev binary at target/debug/capri-lite.exe
+./target/debug/capri-lite.exe
+```
+
+Check service reachability:
+
+```sh
+cd lite
+npm run doctor       # prints config + which providers are online
+```
+
+## Configuration
+
+Defaults live in `config/capri.lite.json` and point at `alfie.local`:
+
+- LLM: `http://alfie.local:8080/v1` (model `qwen4-35b-a3b-abliterated-ud-q6`)
+- STT: `http://alfie.local:8007/v1`
+- TTS: `http://alfie.local:8090/v1` (Breeze TTS, voice `capri`)
+- Embeddings: unset by default (built-in local hashed embeddings are used)
+
+All services are OpenAI-compatible HTTP endpoints, so any provider works. Edit them in
+**Settings** (LLM, Speech, Embeddings sections) or copy `config/capri.lite.local.example.json`
+to `config/capri.lite.local.json` and fill in `baseUrl`/`model`/`apiKey`. The local file is
+git-ignored and overrides the defaults. `OPENAI_API_KEY` / `OPENAI_BASE_URL` are used as a
+fallback when no LLM key is set.
+
+### Services
+
+- **Settings → LLM / Speech / Embeddings** edit endpoint, model, STT language, TTS voice and
+  API keys. Keys are write-only: the browser only ever sees whether a key is configured
+  (`hasApiKey`), and saved keys live in the git-ignored `capri.lite.local.json`.
+- **Model & voice discovery** — **Refresh services** queries `GET /api/services`, which probes
+  the LLM `/models` and TTS `/voices` endpoints and returns online state, model ids and
+  voice ids. The model/voice fields offer them as suggestions (datalists) and show a live
+  status line per service.
+- **Embeddings** are optional; when endpoint + model are set, memory recall uses the remote
+  `/embeddings` provider, otherwise the local hashed embedder is used.
+
+Environment overrides: `CAPRI_LITE_LLM_URL`, `CAPRI_LITE_LLM_MODEL`, `CAPRI_LITE_LLM_KEY`,
+`CAPRI_LITE_STT_URL`, `CAPRI_LITE_STT_KEY`, `CAPRI_LITE_TTS_URL`, `CAPRI_LITE_TTS_KEY`,
+`CAPRI_LITE_TTS_VOICE`, `CAPRI_LITE_EMBED_URL`, `CAPRI_LITE_EMBED_KEY`,
+`CAPRI_LITE_EMBED_MODEL`, `CAPRI_LITE_SHELL`, `CAPRI_LITE_PORT`, `CAPRI_LITE_HOST`,
+`CAPRI_LITE_CONFIG`.
+
+The persona is read from the existing `../config/workspace/PERSONALITY.md`, so the
+character stays the same as the original app. Owner edits are saved to
+`data/workspace/PERSONALITY.md` and can be edited in **Settings → Personality**.
+
+The four communication styles from the original app (`neutral`, `romantic`,
+`business`, `wild`) are ported verbatim and selectable from the character stage;
+the active style is injected into every system prompt.
+
+### Memory, context, files and shell
+
+- **Memory** — facts live in SQLite with FTS5 plus an embedding for hybrid recall.
+  Embeddings use a dependency-free local hashed embedder by default; set
+  `embeddings.baseUrl`/`model` (OpenAI-compatible `/embeddings`) to use a remote provider.
+  `memory.autoExtract` (default on) extracts durable owner facts after each reply in the
+  background; duplicates are skipped by text containment and embedding similarity (~0.88).
+- **Context** — `context.maxHistoryMessages`, `maxContextChars`, `keepRecentMessages` and
+  `summarize` control history size. When exceeded, older turns are summarised into a
+  stored per-session summary (`CONVERSATION SUMMARY SO FAR` in the prompt).
+- **Attachments / vision** — attach up to 4 images or text files per message (📎). Images
+  are downscaled client-side and sent as OpenAI `image_url` parts to the multimodal model;
+  text files are inlined. Attachments are stored with the message and reused on regenerate.
+- **File access** (`files.allowedDirs`) — scoped `file_list` / `file_read` / `file_write`
+  tools; paths are resolved and checked (realpath) to stay inside the allowed folders.
+  Disabled until at least one folder is added in **Settings → Allowed folders**.
+- **Shell** (`shell.enabled`, default **off**) — the `shell` tool runs local commands with a
+  timeout and optional `shell.allowedCommands` prefixes. Enable it in **Settings → Enable
+  shell access** (or `CAPRI_LITE_SHELL=1`).
+- **Calculator & web search** — `calculator` evaluates expressions safely (no `eval`);
+  `web_search` uses DuckDuckGo HTML with an Instant Answer API fallback.
+- **Settings → Tools** lists every tool with a checkbox; toggles persist to `tools.enabled`
+  and apply immediately (no restart). Gated tools show a `needs folders` / `needs shell`
+  badge until their prerequisite is enabled.
+
+## Security
+
+The core listens on `127.0.0.1` only and is locked down:
+
+- **Per-launch token** — the core generates a random token at startup (override with
+  `CAPRI_LITE_TOKEN`). Every `/api/*` request except `GET /api/token` must send it as
+  `x-capri-token: <token>` or `Authorization: Bearer <token>`; otherwise `401`.
+- **Origin allowlist** — requests with a foreign `Origin` are rejected (`403`); only the
+  core origin (`http://127.0.0.1:<port>`, `http://localhost:<port>`) and the Tauri shell
+  origins (`http://tauri.localhost`, `tauri://localhost`) are allowed. CORS echoes only
+  those origins (no wildcard).
+- **Host check** — unexpected `Host` headers are rejected (`403`) to block DNS rebinding.
+- The browser UI fetches the token from `/api/token` (same-origin) and sends it on every
+  API call. Credentials for the LLM/STT/TTS providers never reach the browser.
+
+## HTTP API
+
+| Method                 | Path                               | Purpose                                                                                             |
+| ---------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `GET`                  | `/api/token`                       | Per-launch API token (same-origin / shell only)                                                     |
+| `GET`                  | `/api/health`                      | Liveness + per-provider reachability                                                                |
+| `GET`                  | `/api/config`                      | Sanitized config (never includes keys)                                                              |
+| `PUT`                  | `/api/config`                      | Edit model / endpoints / voice; persists to `config/capri.lite.local.json`                          |
+| `POST`                 | `/api/chat`                        | `{ sessionId, text, stream?, regenerate? }` → SSE events (`delta`, `tool`, `done`, `error`) or JSON |
+| `POST`                 | `/api/stt`                         | Raw audio body → `{ text }`                                                                         |
+| `POST`                 | `/api/tts`                         | `{ text, voice? }` → audio bytes                                                                    |
+| `GET`/`POST`           | `/api/sessions`                    | List / create conversations                                                                         |
+| `GET`/`PATCH`/`DELETE` | `/api/sessions/:id`                | History / rename / delete                                                                           |
+| `POST`                 | `/api/sessions/:id/reset`          | Clear a conversation                                                                                |
+| `GET`/`POST`           | `/api/memory`                      | List / search (`?q=`) / add facts                                                                   |
+| `PUT`                  | `/api/memory/:id`                  | Edit a fact                                                                                         |
+| `DELETE`               | `/api/memory/:id`                  | Forget a fact                                                                                       |
+| `POST`                 | `/api/memory/import`               | Import facts from workspace `USER.md` / `MEMORY.md`                                                 |
+| `DELETE`               | `/api/sessions/:id/messages/:mid`  | Delete a message (`?truncate=1` to delete it and everything after)                                  |
+| `POST`                 | `/api/sessions/:id/truncate`       | `{ fromId }` — truncate for edit-and-resend                                                         |
+| `GET`                  | `/api/services`                    | Service discovery: online state, LLM models, TTS voices                                             |
+| `GET`/`PUT`            | `/api/character/state`             | Shared character state (`mood`, `speaking`, `thinking`) for the pet window                          |
+| `GET`                  | `/api/character`                   | Personality, active style, available styles                                                         |
+| `PUT`                  | `/api/character/style`             | `{ style }` — neutral / romantic / business / wild                                                  |
+| `PUT`                  | `/api/character/personality`       | `{ personality }` — save owner edits                                                                |
+| `POST`                 | `/api/character/personality/reset` | Restore the factory Capri persona                                                                   |
+
+## How a turn works
+
+1. The user's message (and any attachments) is stored. History is loaded within the
+   context budget; older turns may be rolled into a stored summary first.
+2. The system prompt = Capri personality (`PERSONALITY.md`) + active communication style +
+   conversation rules + tool guidance + hybrid memory recall (FTS + embeddings) +
+   conversation summary + current time.
+3. The LLM is called with OpenAI function schemas (only currently-permitted tools are
+   advertised). If it calls tools, they execute and results are fed back, looping up to
+   `tools.maxIterations` times. Attachments become `image_url` / text parts.
+4. The reply streams to the browser, a leading `[mood:…]` (or bare `[happy]`) tag drives
+   the avatar expression and is stripped from stored history, then the assistant message
+   is saved. When `memory.autoExtract` is on, durable owner facts are extracted in the
+   background.
+
+## Tests
+
+```sh
+cd lite
+npm test             # unit (store, agent with mock LLM) + live alfie.local tests
+npm run test:live    # only the live alfie.local tests (auto-skip if unreachable)
+```
+
+The live suite verifies streaming chat, the full TTS→STT round-trip, and an
+end-to-end agent turn against `alfie.local`.
+
+## Layout
+
+```
+lite/
+  src/
+    config.mjs              config load + env/local overrides
+    character/              personality (PERSONALITY.md) + communication styles
+    providers/llm.mjs       OpenAI-compatible streaming + tool calls
+    providers/stt.mjs       /audio/transcriptions
+    providers/tts.mjs       /audio/speech
+    store/db.mjs            SQLite sessions, messages, attachments, summaries, FTS5 memory
+    memory.mjs              dedupe, embeddings, hybrid recall, auto-extract, summarize
+    providers/embeddings.mjs local hashed embeddings + optional remote /embeddings
+    agent/tools.mjs         tool registry + OpenAI schemas
+    agent/prompt.mjs        system prompt builder
+    agent/core.mjs          turn loop (memory → LLM → tools → stream)
+    server/http.mjs         HTTP/SSE server + static UI
+    index.mjs               entry point + doctor
+  web/                      vanilla UI (character stage, chat, mic, streaming TTS,
+                            memory, sessions, style chips, personality + settings editors)
+  src-tauri/                Tauri 2 shell (Rust)
+  tools/                    build-character-assets.py (expressions) + build-pose-assets.py (poses)
+  config/                   defaults + example local override
+  test/                     unit + live tests
+```
+
+## Notes / next steps
+
+- The core is a single Node process (~50–80 MB) instead of OpenClaw's gateway; the
+  shell is a single WebView2 window instead of Electron's multi-process Chromium.
+- If you later want to remove the Node runtime entirely, the core is small enough to
+  port to Rust (`axum` + `rusqlite` + `reqwest`) and fold into the Tauri binary.
+- Character sprites are regenerated from the repo art with
+  `python lite/tools/build-character-assets.py` (full-body Capri + 9 animated expressions)
+  and `python lite/tools/build-pose-assets.py` (background-keyed poses: dance, pull-up, sleep).
+- UI niceties: welcome starters on an empty chat, typing indicator, **Stop** button while
+  a reply streams, **markdown rendering** in replies (headings, bold/italic, inline code,
+  fenced code blocks, lists, blockquotes, rules, and clickable links that open in the
+  system browser under Tauri; all raw HTML is escaped), message timestamps,
+  copy/regenerate/delete/edit-and-resend actions, memory search/edit/import, idle pose
+  variation, idle sleep after 60 s, and `Esc` closes panels. The pet also shows a thinking
+  indicator while a reply is pending.
+- **Visual effects** (ported from the original): periodic **glitch bursts** (RGB-split
+  brand/headings, horizontal glitch bars, slight screen jitter), a **CRT overlay**
+  (scanlines, vignette, flicker) and **SVG lightning bolts** — around the brand on replies /
+  speaking and as an electric aura + mood bursts around the character while she speaks.
+  Toggle in **Settings → Effects** (also respects `prefers-reduced-motion`).
+- **Look & feel** — cyberpunk theme ported from the original app: Exo 2 font
+  (`web/fonts/exo2.ttf`, OFL), teal-dark panels (`#0c1d1b`/`#122d2a`), cyan `#8ef5ed`,
+  pink `#ff549a`, yellow `#f5e955`, angled clip-path corners, grid + scanline overlays
+  and neon accents.
+- Advanced features from the original app (screen capture, computer control, Spotify,
+  Discord/Telegram, clip editor, 3D avatar) are intentionally out of scope for this
+  lean core; they can be added back as optional modules against the same HTTP surface.

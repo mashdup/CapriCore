@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Capri</title>
+    <style>
+      html,
+      body {
+        background: transparent !important;
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+      }
+    </style>
+    <link rel="stylesheet" href="pet.css" />
+  </head>
+  <body class="pet">
+    <div id="pet-wrap" class="pet-wrap" data-mood="calm">
+      <div class="pet-glow" aria-hidden="true"></div>
+      <div id="pet-thinking" class="pet-thinking" hidden><i></i><i></i><i></i></div>
+      <img id="pet" class="pet-sprite" src="character/capri.webp" alt="Capri" draggable="false" />
+      <button id="chat-btn" class="pet-chat-btn" type="button" title="Open chat">💬</button>
+    </div>
+    <div class="pet-crt" aria-hidden="true"></div>
+    <div class="pet-vignette" aria-hidden="true"></div>
+    <div id="pet-menu" class="pet-menu" hidden>
+      <button type="button" data-action="chat">Open chat</button>
+      <button type="button" data-action="pin">Always on top <span id="pin-mark">✓</span></button>
+      <button type="button" data-action="hide">Hide character</button>
+      <button type="button" data-action="quit">Quit</button>
+    </div>
+    <script type="module" src="pet.js"></script>
+  </body>
+</html>

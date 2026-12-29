@@ -1,0 +1,1534 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import { renderMarkdown } from './markdown.js';
+import {
+  applyEffectsClass,
+  effectsPreference,
+  scheduleGlitches,
+  setEffectsEnabled,
+  spawnLightning,
+  triggerGlitch,
+} from './fx.js';
+
+const $ = (selector) => document.querySelector(selector);
+const API_BASE = window.__CAPRI_API ?? '';
+
+const KNOWN_MOODS = new Set([
+  'happy',
+  'playful',
+  'curious',
+  'surprised',
+  'sad',
+  'sleepy',
+  'excited',
+  'shy',
+  'laughing',
+  'calm',
+  'wink',
+  'skeptical',
+  'neutral',
+]);
+
+function stripMoodPrefix(text) {
+  const explicit = /^\s*\[mood:([a-z]+)\]\s*/i.exec(text);
+  if (explicit) return text.slice(explicit[0].length);
+  const bare = /^\s*\[([a-z]+)\]\s*/i.exec(text);
+  if (bare && KNOWN_MOODS.has(bare[1].toLowerCase())) return text.slice(bare[0].length);
+  return text;
+}
+
+function setMarkdown(element, text) {
+  element.innerHTML = renderMarkdown(stripMoodPrefix(String(text ?? '')));
+}
+
+function invoke(command, args) {
+  try {
+    return window.__TAURI__?.core?.invoke?.(command, args);
+  } catch {
+    return undefined;
+  }
+}
+
+const state = {
+  token: null,
+  config: null,
+  character: null,
+  sessionId: 'default',
+  busy: false,
+  ttsOn: localStorage.getItem('capri.tts') !== 'off',
+  recording: false,
+  recorder: null,
+  chunks: [],
+  chatController: null,
+  pendingAttachments: [],
+  services: null,
+};
+
+const els = {
+  topbar: $('.topbar'),
+  windowControls: $('.window-controls'),
+  winMin: $('#win-min'),
+  winMax: $('#win-max'),
+  winClose: $('#win-close'),
+  statusLabel: $('#status-label'),
+  sessionSelect: $('#session-select'),
+  newChat: $('#new-chat'),
+  resetChat: $('#reset-chat'),
+  toggleMemory: $('#toggle-memory'),
+  toggleSettings: $('#toggle-settings'),
+  transcript: $('#transcript'),
+  input: $('#input'),
+  send: $('#send'),
+  stop: $('#stop'),
+  attachBtn: $('#attach'),
+  fileInput: $('#file-input'),
+  attachmentTray: $('#attachment-tray'),
+  mic: $('#mic'),
+  toggleTts: $('#toggle-tts'),
+  memoryPanel: $('#memory-panel'),
+  memoryForm: $('#memory-form'),
+  memoryText: $('#memory-text'),
+  memoryList: $('#memory-list'),
+  memorySearch: $('#memory-search'),
+  memoryImport: $('#memory-import'),
+  memoryStatus: $('#memory-status'),
+  settingsPanel: $('#settings-panel'),
+  settingsBody: $('#settings-body'),
+  settingsForm: $('#settings-form'),
+  settingsSave: $('#settings-save'),
+  settingsStatus: $('#settings-status'),
+  styleChips: $('#style-chips'),
+  personalityText: $('#personality-text'),
+  personalitySave: $('#personality-save'),
+  personalityReset: $('#personality-reset'),
+  personalityStatus: $('#personality-status'),
+};
+
+function authHeaders(extra = {}) {
+  return { ...(state.token ? { 'x-capri-token': state.token } : {}), ...extra };
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: authHeaders({
+      ...(options.body && !(options.body instanceof Blob)
+        ? { 'content-type': 'application/json' }
+        : {}),
+      ...(options.headers ?? {}),
+    }),
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.error || `Request failed (${response.status})`);
+  }
+  return response;
+}
+
+// ---- character state (drives the separate desktop pet window) ----
+let currentMood = null;
+let currentSpeaking = false;
+let moodClearTimer;
+
+function pushCharacterState(patch) {
+  api('/api/character/state', { method: 'PUT', body: JSON.stringify(patch) }).catch(() => {});
+}
+
+function brandLightning() {
+  const brand = document.querySelector('.brand');
+  if (!brand) return;
+  const rect = brand.getBoundingClientRect();
+  for (let index = 0; index < 2; index += 1) {
+    const startX = rect.left + Math.random() * rect.width;
+    const startY = rect.top + Math.random() * rect.height;
+    const angle = Math.random() * Math.PI * 2;
+    const length = 26 + Math.random() * 40;
+    spawnLightning({
+      x1: startX,
+      y1: startY,
+      x2: startX + Math.cos(angle) * length,
+      y2: startY + Math.sin(angle) * length,
+      color: index % 2 ? '#ff549a' : '#8ef5ed',
+      width: 1.3,
+      duration: 360,
+      branches: 1,
+    });
+  }
+}
+
+function setMood(mood) {
+  currentMood = mood ? String(mood).toLowerCase() : null;
+  pushCharacterState({ mood: currentMood });
+  clearTimeout(moodClearTimer);
+  if (currentMood) {
+    moodClearTimer = setTimeout(() => resetMood(), 18000);
+    triggerGlitch();
+    brandLightning();
+  }
+}
+
+function resetMood() {
+  if (currentMood === null) return;
+  currentMood = null;
+  clearTimeout(moodClearTimer);
+  pushCharacterState({ mood: null });
+}
+
+function setSpeaking(speaking) {
+  if (currentSpeaking === speaking) return;
+  currentSpeaking = speaking;
+  pushCharacterState({ speaking });
+  if (speaking) {
+    triggerGlitch();
+    brandLightning();
+  }
+}
+
+let currentThinking = false;
+function setThinking(thinking) {
+  if (currentThinking === thinking) return;
+  currentThinking = thinking;
+  pushCharacterState({ thinking });
+}
+
+// ---- transcript ----
+const WELCOME_PROMPTS = [
+  'Who are you?',
+  'What do you remember about me?',
+  'Tell me something about Night City.',
+  'What can you do?',
+];
+
+function scrollToBottom() {
+  els.transcript.scrollTop = els.transcript.scrollHeight;
+}
+
+function formatTime(ms) {
+  try {
+    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function decorateBubble(bubble, { role, messageId, text, time, isLast }) {
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const stamp = document.createElement('span');
+  stamp.textContent = formatTime(time);
+  meta.append(stamp);
+
+  const addButton = (label, title, handler) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'ghost';
+    button.textContent = label;
+    if (title) button.title = title;
+    button.addEventListener('click', handler);
+    meta.append(button);
+    return button;
+  };
+
+  if (role === 'assistant' && text) {
+    const copyButton = addButton('Copy', 'Copy reply', async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        copyButton.textContent = 'Copied';
+        setTimeout(() => (copyButton.textContent = 'Copy'), 1200);
+      } catch {
+        // Clipboard unavailable.
+      }
+    });
+    if (isLast) addButton('Regenerate', 'Regenerate this reply', () => regenerateReply());
+    if (messageId)
+      addButton('Delete', 'Delete this message', () => deleteMessage(messageId, false));
+  } else if (role === 'user' && messageId) {
+    addButton('Edit', 'Edit and resend', () => editUserMessage(bubble, messageId, text));
+    addButton('Delete', 'Delete from here', () => deleteMessage(messageId, true));
+  }
+  bubble.append(meta);
+}
+
+function addBubble(role, text = '', { time, messageId, attachments } = {}) {
+  const bubble = document.createElement('div');
+  bubble.className = `msg ${role}`;
+  const list = Array.isArray(attachments) ? attachments : [];
+  if (list.length) {
+    const box = document.createElement('div');
+    box.className = 'att-list';
+    for (const attachment of list) {
+      if (attachment.kind === 'image' && attachment.dataUrl) {
+        const img = document.createElement('img');
+        img.className = 'att-thumb';
+        img.src = attachment.dataUrl;
+        img.alt = attachment.name ?? 'image';
+        box.append(img);
+      } else {
+        const chip = document.createElement('span');
+        chip.className = 'att-file';
+        chip.textContent = `📄 ${attachment.name ?? 'file'}`;
+        box.append(chip);
+      }
+    }
+    bubble.append(box);
+  }
+  const body = document.createElement('div');
+  body.className = 'text';
+  if (role === 'assistant') {
+    body.classList.add('markdown');
+    if (text) setMarkdown(body, text);
+  } else {
+    body.textContent = text;
+  }
+  bubble.append(body);
+  if (messageId !== undefined && messageId !== null) bubble.dataset.messageId = String(messageId);
+  els.transcript.append(bubble);
+  scrollToBottom();
+  return bubble;
+}
+
+const bubbleText = (bubble) => bubble.querySelector('.text');
+
+function renderWelcome() {
+  if (els.transcript.querySelector('.msg')) return;
+  const welcome = document.createElement('div');
+  welcome.className = 'welcome';
+  const heading = document.createElement('h2');
+  heading.textContent = 'Hey, choom.';
+  const subtitle = document.createElement('p');
+  subtitle.textContent = 'Capri is online. Type a message, use the mic, or pick a starter below.';
+  const chips = document.createElement('div');
+  chips.className = 'chips';
+  for (const prompt of WELCOME_PROMPTS) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'ghost';
+    button.textContent = prompt;
+    button.addEventListener('click', () => sendMessage(prompt));
+    chips.append(button);
+  }
+  welcome.append(heading, subtitle, chips);
+  els.transcript.append(welcome);
+}
+
+function renderHistory(messages) {
+  els.transcript.innerHTML = '';
+  const visible = messages.filter((m) => m.role === 'user' || m.role === 'assistant');
+  visible.forEach((message, index) => {
+    const bubble = addBubble(message.role, message.content, {
+      time: message.created_at,
+      messageId: message.id,
+      attachments: message.attachments,
+    });
+    decorateBubble(bubble, {
+      role: message.role,
+      messageId: message.id,
+      text: message.content,
+      time: message.created_at,
+      isLast: index === visible.length - 1,
+    });
+  });
+  if (!visible.length) renderWelcome();
+}
+
+function clearWelcome() {
+  els.transcript.querySelector('.welcome')?.remove();
+}
+
+function setBusy(busy) {
+  state.busy = busy;
+  els.send.disabled = busy;
+  els.input.disabled = busy;
+}
+
+// ---- message actions ----
+async function deleteMessage(messageId, truncate) {
+  if (!messageId || state.busy) return;
+  try {
+    const suffix = truncate ? '?truncate=1' : '';
+    await api(
+      `/api/sessions/${encodeURIComponent(state.sessionId)}/messages/${messageId}${suffix}`,
+      { method: 'DELETE' },
+    );
+    await loadSession(state.sessionId);
+  } catch (error) {
+    addBubble('error', String(error.message ?? error));
+  }
+}
+
+async function regenerateReply() {
+  if (state.busy) return;
+  const assistants = [...els.transcript.querySelectorAll('.msg.assistant')];
+  assistants.at(-1)?.remove();
+  await runChat({ text: '', regenerate: true });
+}
+
+function editUserMessage(bubble, messageId, original) {
+  if (state.busy || bubble.querySelector('.edit-box')) return;
+  const body = bubbleText(bubble);
+  const box = document.createElement('div');
+  box.className = 'edit-box';
+  const area = document.createElement('textarea');
+  area.value = original;
+  area.rows = Math.min(6, Math.max(2, Math.ceil(original.length / 44)));
+  const actions = document.createElement('div');
+  actions.className = 'edit-actions';
+  const save = document.createElement('button');
+  save.type = 'button';
+  save.textContent = 'Save & resend';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'ghost';
+  cancel.textContent = 'Cancel';
+  actions.append(save, cancel);
+  box.append(area, actions);
+  body.style.display = 'none';
+  bubble.append(box);
+  area.focus();
+  area.setSelectionRange(area.value.length, area.value.length);
+  cancel.addEventListener('click', () => {
+    box.remove();
+    body.style.display = '';
+  });
+  save.addEventListener('click', async () => {
+    const value = area.value.trim();
+    if (!value) return;
+    save.disabled = true;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/truncate`, {
+        method: 'POST',
+        body: JSON.stringify({ fromId: messageId }),
+      });
+      await loadSession(state.sessionId);
+      await sendMessage(value);
+    } catch (error) {
+      addBubble('error', String(error.message ?? error));
+      save.disabled = false;
+    }
+  });
+}
+
+// ---- attachments ----
+const MAX_ATTACHMENTS = 4;
+const MAX_IMAGE_DIM = 1024;
+const MAX_TEXT_CHARS = 20000;
+const TEXT_EXTENSIONS =
+  /\.(txt|md|markdown|json|csv|log|xml|yaml|yml|js|mjs|ts|css|html|py|sh|ini|toml)$/i;
+
+function renderAttachmentTray() {
+  const list = state.pendingAttachments;
+  els.attachmentTray.innerHTML = '';
+  els.attachmentTray.hidden = !list.length;
+  list.forEach((attachment, index) => {
+    const chip = document.createElement('div');
+    chip.className = 'attachment-chip';
+    if (attachment.kind === 'image') {
+      const img = document.createElement('img');
+      img.src = attachment.dataUrl;
+      img.alt = attachment.name;
+      chip.append(img);
+    } else {
+      const icon = document.createElement('span');
+      icon.textContent = '📄';
+      chip.append(icon);
+    }
+    const name = document.createElement('span');
+    name.className = 'attachment-name';
+    name.textContent = attachment.name;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'ghost attachment-remove';
+    remove.textContent = '✕';
+    remove.title = 'Remove';
+    remove.addEventListener('click', () => {
+      state.pendingAttachments.splice(index, 1);
+      renderAttachmentTray();
+    });
+    chip.append(name, remove);
+    els.attachmentTray.append(chip);
+  });
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function downscaleImage(file) {
+  const dataUrl = await readFileAsDataUrl(file);
+  const image = new Image();
+  await new Promise((resolve, reject) => {
+    image.onload = resolve;
+    image.onerror = () => reject(new Error(`Could not decode ${file.name}`));
+    image.src = dataUrl;
+  });
+  const scale = Math.min(1, MAX_IMAGE_DIM / Math.max(image.width, image.height));
+  if (scale === 1 && dataUrl.length < 1_500_000) return { dataUrl, mime: file.type || 'image/png' };
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(image.width * scale));
+  canvas.height = Math.max(1, Math.round(image.height * scale));
+  const context = canvas.getContext('2d');
+  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return { dataUrl: canvas.toDataURL('image/jpeg', 0.85), mime: 'image/jpeg' };
+}
+
+async function addFiles(fileList) {
+  for (const file of [...fileList]) {
+    if (state.pendingAttachments.length >= MAX_ATTACHMENTS) {
+      addBubble('error', `Up to ${MAX_ATTACHMENTS} attachments per message.`);
+      break;
+    }
+    try {
+      if (file.type.startsWith('image/')) {
+        const { dataUrl, mime } = await downscaleImage(file);
+        state.pendingAttachments.push({
+          name: file.name.slice(0, 120),
+          kind: 'image',
+          mime,
+          dataUrl,
+        });
+      } else if (file.type.startsWith('text/') || TEXT_EXTENSIONS.test(file.name)) {
+        const text = (await file.text()).slice(0, MAX_TEXT_CHARS);
+        state.pendingAttachments.push({
+          name: file.name.slice(0, 120),
+          kind: 'text',
+          mime: 'text/plain',
+          text,
+        });
+      } else {
+        addBubble('error', `Unsupported file type: ${file.name}`);
+      }
+    } catch (error) {
+      addBubble('error', String(error.message ?? error));
+    }
+  }
+  renderAttachmentTray();
+}
+
+async function sendMessage(text) {
+  const value = String(text ?? els.input.value).trim();
+  const attachments = state.pendingAttachments.slice();
+  if ((!value && !attachments.length) || state.busy) return;
+  els.input.value = '';
+  state.pendingAttachments = [];
+  renderAttachmentTray();
+  autoResize();
+  clearWelcome();
+  triggerGlitch({ strength: 0.7 });
+  addBubble('user', value, { attachments });
+  await runChat({ text: value, regenerate: false, attachments });
+}
+
+async function runChat({ text, regenerate = false, attachments = [] }) {
+  if (state.busy) return;
+  setBusy(true);
+  clearWelcome();
+  setThinking(true);
+
+  const controller = new AbortController();
+  state.chatController = controller;
+  els.stop.hidden = false;
+
+  const assistant = addBubble('assistant', '');
+  const assistantBody = bubbleText(assistant);
+  const typing = document.createElement('div');
+  typing.className = 'typing';
+  typing.innerHTML = '<i></i><i></i><i></i>';
+  assistantBody.append(typing);
+  let toolChip = null;
+  let firstDelta = false;
+
+  try {
+    const response = await fetch(`${API_BASE}/api/chat`, {
+      method: 'POST',
+      headers: authHeaders({ 'content-type': 'application/json' }),
+      body: JSON.stringify({
+        sessionId: state.sessionId,
+        text,
+        stream: true,
+        regenerate,
+        attachments,
+      }),
+      signal: controller.signal,
+    });
+    if (!response.ok || !response.body) {
+      const detail = await response.json().catch(() => ({}));
+      throw new Error(detail.error || `Chat failed (${response.status})`);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalText = '';
+    let mood = null;
+
+    while (true) {
+      const { value: chunk, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(chunk, { stream: true });
+      let boundary;
+      while ((boundary = buffer.indexOf('\n\n')) >= 0) {
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        for (const line of block.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === '[DONE]') continue;
+          let event;
+          try {
+            event = JSON.parse(data);
+          } catch {
+            continue;
+          }
+          if (event.type === 'delta') {
+            if (!firstDelta) {
+              firstDelta = true;
+              typing.remove();
+              setThinking(false);
+            }
+            finalText += event.text;
+            setMarkdown(assistantBody, finalText);
+            scrollToBottom();
+          } else if (event.type === 'tool') {
+            if (!toolChip || event.status === 'start') {
+              toolChip = document.createElement('div');
+              toolChip.className = 'tool-chip';
+              toolChip.textContent = `🔧 ${event.name}`;
+              assistant.prepend(toolChip);
+            }
+            if (event.status === 'done') {
+              toolChip.classList.add('done');
+              toolChip.textContent = `${event.ok ? '✓' : '✕'} ${event.name}`;
+            }
+          } else if (event.type === 'done') {
+            finalText = event.message?.content ?? finalText;
+            mood = event.mood ?? null;
+            setMarkdown(assistantBody, finalText);
+          } else if (event.type === 'error') {
+            throw new Error(event.message);
+          }
+        }
+      }
+    }
+
+    typing.remove();
+    setThinking(false);
+    setMood(mood);
+    if (finalText && state.ttsOn) speak(finalText);
+    await loadSession(state.sessionId);
+  } catch (error) {
+    typing.remove();
+    setThinking(false);
+    if (error?.name === 'AbortError') {
+      stopPlayback();
+      await loadSession(state.sessionId).catch(() => {});
+    } else {
+      assistant.remove();
+      const bubble = addBubble('error', String(error.message ?? error));
+      setTimeout(() => bubble.remove(), 8000);
+    }
+  } finally {
+    setThinking(false);
+    els.stop.hidden = true;
+    state.chatController = null;
+    setBusy(false);
+    els.input.focus();
+  }
+}
+
+function stopGenerating() {
+  state.chatController?.abort();
+  stopPlayback();
+}
+
+// ---- text to speech (streaming PCM via Web Audio) ----
+let audioCtx = null;
+let playback = null;
+
+function getAudioContext() {
+  if (!audioCtx) {
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return null;
+    audioCtx = new Ctor();
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+
+function stopPlayback() {
+  if (!playback) return;
+  const current = playback;
+  playback = null;
+  try {
+    current.controller.abort();
+  } catch {
+    // Already aborted.
+  }
+  for (const source of current.sources) {
+    try {
+      source.stop();
+    } catch {
+      // Already stopped.
+    }
+  }
+  current.sources.clear();
+  setSpeaking(false);
+}
+
+async function speak(text) {
+  stopPlayback();
+  const ctx = getAudioContext();
+  if (!ctx) return speakBuffered(text);
+
+  const controller = new AbortController();
+  const current = {
+    controller,
+    sources: new Set(),
+    nextTime: ctx.currentTime + 0.12,
+    active: 0,
+  };
+  playback = current;
+  setSpeaking(true);
+
+  try {
+    const response = await fetch(`${API_BASE}/api/tts`, {
+      method: 'POST',
+      headers: authHeaders({ 'content-type': 'application/json' }),
+      body: JSON.stringify({ text, stream: true, format: 'pcm' }),
+      signal: controller.signal,
+    });
+    if (!response.ok || !response.body) throw new Error(`TTS failed (${response.status})`);
+    const sampleRate = Number(response.headers.get('x-sample-rate')) || 24000;
+    const reader = response.body.getReader();
+    let leftover = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      let bytes = value;
+      if (leftover) {
+        const merged = new Uint8Array(leftover.length + value.length);
+        merged.set(leftover);
+        merged.set(value, leftover.length);
+        bytes = merged;
+        leftover = null;
+      }
+      if (bytes.length % 2) {
+        leftover = bytes.slice(bytes.length - 1);
+        bytes = bytes.subarray(0, bytes.length - 1);
+      }
+      if (!bytes.length) continue;
+
+      const samples = bytes.length / 2;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const buffer = ctx.createBuffer(1, samples, sampleRate);
+      const channel = buffer.getChannelData(0);
+      for (let i = 0; i < samples; i += 1) channel[i] = view.getInt16(i * 2, true) / 32768;
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      const startAt = Math.max(current.nextTime, ctx.currentTime);
+      source.start(startAt);
+      current.nextTime = startAt + buffer.duration;
+      current.sources.add(source);
+      current.active += 1;
+      source.onended = () => {
+        current.sources.delete(source);
+        current.active -= 1;
+        if (current.active === 0 && playback === current) {
+          playback = null;
+          setSpeaking(false);
+        }
+      };
+    }
+
+    if (current.active === 0 && playback === current) {
+      playback = null;
+      setSpeaking(false);
+    }
+  } catch (error) {
+    if (error?.name !== 'AbortError') console.warn('TTS failed', error);
+    if (playback === current) {
+      playback = null;
+      setSpeaking(false);
+    }
+  }
+}
+
+async function speakBuffered(text) {
+  // Fallback for browsers without Web Audio.
+  try {
+    setSpeaking(true);
+    const response = await api('/api/tts', {
+      method: 'POST',
+      body: JSON.stringify({ text, stream: false }),
+    });
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    audio.addEventListener('ended', () => {
+      setSpeaking(false);
+      URL.revokeObjectURL(url);
+    });
+    await audio.play().catch(() => setSpeaking(false));
+  } catch (error) {
+    setSpeaking(false);
+    console.warn('TTS failed', error);
+  }
+}
+
+// ---- speech to text ----
+async function toggleRecording() {
+  if (state.recording) {
+    state.recorder?.stop();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    alert('Microphone is not available in this browser context.');
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg', 'audio/mp4'].find(
+      (type) => window.MediaRecorder?.isTypeSupported?.(type),
+    );
+    state.recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    state.chunks = [];
+    state.recorder.addEventListener('dataavailable', (event) => {
+      if (event.data.size) state.chunks.push(event.data);
+    });
+    state.recorder.addEventListener('stop', async () => {
+      stream.getTracks().forEach((track) => track.stop());
+      state.recording = false;
+      els.mic.classList.remove('recording');
+      els.mic.querySelector('.mic-label').textContent = 'Talk';
+      const blob = new Blob(state.chunks, { type: state.recorder.mimeType || 'audio/webm' });
+      if (!blob.size) return;
+      try {
+        els.mic.disabled = true;
+        const response = await fetch(`${API_BASE}/api/stt`, {
+          method: 'POST',
+          headers: authHeaders({
+            'content-type': blob.type,
+            'x-audio-type': blob.type,
+            'x-audio-filename': 'speech.webm',
+          }),
+          body: blob,
+        });
+        const detail = await response.json();
+        if (!response.ok) throw new Error(detail.error || 'Transcription failed');
+        if (detail.text) await sendMessage(detail.text);
+      } catch (error) {
+        addBubble('error', String(error.message ?? error));
+      } finally {
+        els.mic.disabled = false;
+      }
+    });
+    state.recorder.start();
+    state.recording = true;
+    els.mic.classList.add('recording');
+    els.mic.querySelector('.mic-label').textContent = 'Stop';
+  } catch (error) {
+    addBubble('error', `Microphone error: ${error.message}`);
+  }
+}
+
+// ---- sessions ----
+async function refreshSessions() {
+  const { sessions } = await (await api('/api/sessions')).json();
+  els.sessionSelect.innerHTML = '';
+  for (const session of sessions) {
+    const option = document.createElement('option');
+    option.value = session.id;
+    option.textContent = session.title || 'Chat';
+    els.sessionSelect.append(option);
+  }
+  if (!sessions.some((s) => s.id === state.sessionId) && sessions[0])
+    state.sessionId = sessions[0].id;
+  els.sessionSelect.value = state.sessionId;
+}
+
+async function loadSession(id) {
+  state.sessionId = id;
+  localStorage.setItem('capri.session', id);
+  const { messages } = await (await api(`/api/sessions/${encodeURIComponent(id)}`)).json();
+  renderHistory(messages);
+}
+
+// ---- memory ----
+function memoryStatus(message) {
+  els.memoryStatus.textContent = message;
+  if (message) {
+    setTimeout(() => {
+      if (els.memoryStatus.textContent === message) els.memoryStatus.textContent = '';
+    }, 3000);
+  }
+}
+
+async function refreshMemory() {
+  const query = els.memorySearch.value.trim();
+  const url = query ? `/api/memory?q=${encodeURIComponent(query)}` : '/api/memory';
+  const { facts } = await (await api(url)).json();
+  els.memoryList.innerHTML = '';
+  if (!facts.length) {
+    const li = document.createElement('li');
+    const span = document.createElement('span');
+    span.textContent = query ? 'No matching facts.' : 'Nothing saved yet.';
+    li.append(span);
+    els.memoryList.append(li);
+    return;
+  }
+  for (const fact of facts) {
+    const li = document.createElement('li');
+    const text = document.createElement('span');
+    text.className = 'fact-text';
+    text.textContent = fact.text;
+    const kind = document.createElement('span');
+    kind.className = 'kind';
+    kind.textContent = fact.kind;
+    text.append(kind);
+
+    const actions = document.createElement('span');
+    actions.className = 'fact-actions';
+
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'ghost';
+    edit.textContent = '✎';
+    edit.title = 'Edit fact';
+    edit.addEventListener('click', () => {
+      if (li.querySelector('.fact-edit')) return;
+      const box = document.createElement('div');
+      box.className = 'fact-edit';
+      const area = document.createElement('textarea');
+      area.value = fact.text;
+      area.rows = 2;
+      const row = document.createElement('div');
+      row.className = 'edit-actions';
+      const save = document.createElement('button');
+      save.type = 'button';
+      save.textContent = 'Save';
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.className = 'ghost';
+      cancel.textContent = 'Cancel';
+      row.append(save, cancel);
+      box.append(area, row);
+      text.style.display = 'none';
+      actions.style.display = 'none';
+      li.append(box);
+      area.focus();
+      cancel.addEventListener('click', () => {
+        box.remove();
+        text.style.display = '';
+        actions.style.display = '';
+      });
+      save.addEventListener('click', async () => {
+        const value = area.value.trim();
+        if (!value) return;
+        try {
+          await api(`/api/memory/${fact.id}`, {
+            method: 'PUT',
+            body: JSON.stringify({ text: value }),
+          });
+          refreshMemory();
+        } catch (error) {
+          memoryStatus(String(error.message ?? error));
+        }
+      });
+    });
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'ghost';
+    remove.textContent = '✕';
+    remove.title = 'Forget';
+    remove.addEventListener('click', async () => {
+      await api(`/api/memory/${fact.id}`, { method: 'DELETE' });
+      refreshMemory();
+    });
+
+    actions.append(edit, remove);
+    li.append(text, actions);
+    els.memoryList.append(li);
+  }
+}
+
+// ---- settings ----
+function addSettingsSection(title) {
+  const section = document.createElement('div');
+  section.className = 'settings-section';
+  const heading = document.createElement('h3');
+  heading.textContent = title;
+  section.append(heading);
+  els.settingsForm.append(section);
+  return section;
+}
+
+function addTextField(section, label, path, value) {
+  const field = document.createElement('div');
+  field.className = 'field';
+  const lab = document.createElement('label');
+  lab.textContent = label;
+  lab.htmlFor = `setting-${path}`;
+  const input = document.createElement('input');
+  input.id = `setting-${path}`;
+  input.type = 'text';
+  input.value = value ?? '';
+  input.dataset.path = path;
+  field.append(lab, input);
+  section.append(field);
+  return input;
+}
+
+function addSecretField(section, label, path, hasKey) {
+  const field = document.createElement('div');
+  field.className = 'field';
+  const lab = document.createElement('label');
+  lab.textContent = label;
+  lab.htmlFor = `setting-${path}`;
+  const input = document.createElement('input');
+  input.id = `setting-${path}`;
+  input.type = 'password';
+  input.autocomplete = 'off';
+  input.dataset.secret = path;
+  input.placeholder = hasKey ? '•••••••• (configured — leave blank to keep)' : 'not set';
+  field.append(lab, input);
+  section.append(field);
+  return input;
+}
+
+function addDatalist(section, id, values) {
+  const list = document.createElement('datalist');
+  list.id = id;
+  for (const value of new Set(values ?? [])) {
+    if (!value) continue;
+    const option = document.createElement('option');
+    option.value = value;
+    list.append(option);
+  }
+  section.append(list);
+}
+
+function addServiceStatus(section, key) {
+  const status = document.createElement('div');
+  status.className = 'service-status';
+  status.dataset.service = key;
+  status.textContent = 'checking…';
+  section.append(status);
+  return status;
+}
+
+function updateServiceStatus() {
+  const services = state.services;
+  for (const status of document.querySelectorAll('.service-status')) {
+    const key = status.dataset.service;
+    let text = 'checking…';
+    let ok = null;
+    if (services) {
+      const info = services[key];
+      if (key === 'embeddings' && !info?.configured) {
+        text = 'local hashed embeddings';
+        ok = true;
+      } else if (info) {
+        const parts = [info.online ? 'online' : 'offline'];
+        if (key === 'llm' && info.models?.length) parts.push(`${info.models.length} model(s)`);
+        if (key === 'tts' && info.voices?.length) parts.push(`${info.voices.length} voice(s)`);
+        if (key === 'embeddings' && info.online) parts.push('remote');
+        text = parts.join(' · ');
+        ok = Boolean(info.online);
+      } else {
+        text = 'unknown';
+        ok = false;
+      }
+    }
+    status.textContent = text;
+    status.classList.toggle('ok', ok === true);
+    status.classList.toggle('bad', ok === false);
+  }
+}
+
+async function loadServices() {
+  try {
+    state.services = await (await api('/api/services')).json();
+  } catch {
+    state.services = null;
+  }
+  updateServiceStatus();
+  return state.services;
+}
+
+function addCheckboxField(section, label, path, checked) {
+  const field = document.createElement('div');
+  field.className = 'field checkbox-field';
+  const lab = document.createElement('label');
+  lab.htmlFor = `setting-${path}`;
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.id = `setting-${path}`;
+  input.dataset.path = path;
+  input.checked = Boolean(checked);
+  lab.append(input, document.createTextNode(` ${label}`));
+  field.append(lab);
+  section.append(field);
+  return input;
+}
+
+function renderSettings() {
+  const c = state.config;
+  if (!c) return;
+  els.settingsForm.innerHTML = '';
+
+  const services = state.services;
+
+  const llmSection = addSettingsSection('LLM');
+  addTextField(llmSection, 'Endpoint', 'llm.baseUrl', c.llm.baseUrl);
+  const llmModelInput = addTextField(llmSection, 'Model', 'llm.model', c.llm.model);
+  addDatalist(llmSection, 'llm-models', services?.llm?.models ?? []);
+  llmModelInput.setAttribute('list', 'llm-models');
+  addSecretField(llmSection, 'API key', 'llm.apiKey', c.llm.hasApiKey);
+  addServiceStatus(llmSection, 'llm');
+
+  const speechSection = addSettingsSection('Speech');
+  addTextField(speechSection, 'STT endpoint', 'stt.baseUrl', c.stt.baseUrl);
+  addTextField(speechSection, 'STT model', 'stt.model', c.stt.model);
+  addTextField(speechSection, 'STT language', 'stt.language', c.stt.language);
+  addSecretField(speechSection, 'STT API key', 'stt.apiKey', c.stt.hasApiKey);
+  addServiceStatus(speechSection, 'stt');
+  addTextField(speechSection, 'TTS endpoint', 'tts.baseUrl', c.tts.baseUrl);
+  const ttsVoiceInput = addTextField(speechSection, 'TTS voice', 'tts.voice', c.tts.voice);
+  addDatalist(speechSection, 'tts-voices', services?.tts?.voices ?? []);
+  ttsVoiceInput.setAttribute('list', 'tts-voices');
+  addSecretField(speechSection, 'TTS API key', 'tts.apiKey', c.tts.hasApiKey);
+  addServiceStatus(speechSection, 'tts');
+
+  const embedSection = addSettingsSection('Embeddings');
+  addTextField(
+    embedSection,
+    'Endpoint (optional)',
+    'embeddings.baseUrl',
+    c.embeddings?.baseUrl ?? '',
+  );
+  const embedModelInput = addTextField(
+    embedSection,
+    'Model (optional)',
+    'embeddings.model',
+    c.embeddings?.model ?? '',
+  );
+  addDatalist(embedSection, 'embedding-models', services?.embeddings?.models ?? []);
+  embedModelInput.setAttribute('list', 'embedding-models');
+  addSecretField(embedSection, 'API key', 'embeddings.apiKey', c.embeddings?.hasApiKey);
+  addServiceStatus(embedSection, 'embeddings');
+  const embedHint = document.createElement('p');
+  embedHint.className = 'hint';
+  embedHint.textContent = 'Leave empty to use the built-in local hashed embeddings.';
+  embedSection.append(embedHint);
+
+  const refreshRow = document.createElement('div');
+  refreshRow.className = 'settings-actions';
+  const refreshButton = document.createElement('button');
+  refreshButton.type = 'button';
+  refreshButton.textContent = 'Refresh services';
+  refreshButton.addEventListener('click', async () => {
+    await loadServices();
+    renderSettings();
+  });
+  refreshRow.append(refreshButton);
+  els.settingsForm.append(refreshRow);
+
+  const access = addSettingsSection('Access');
+  addTextField(
+    access,
+    'Allowed folders (file access)',
+    'files.allowedDirs',
+    (c.files?.allowedDirs ?? []).join(', '),
+  );
+  addTextField(access, 'Shell working directory (optional)', 'shell.cwd', c.shell?.cwd ?? '');
+
+  const memorySection = addSettingsSection('Memory');
+  addCheckboxField(
+    memorySection,
+    'Auto-extract durable facts after each reply',
+    'memory.autoExtract',
+    c.memory?.autoExtract !== false,
+  );
+
+  const fxSection = addSettingsSection('Effects');
+  const fxField = document.createElement('div');
+  fxField.className = 'field checkbox-field';
+  const fxLabel = document.createElement('label');
+  fxLabel.htmlFor = 'setting-fx-enabled';
+  const fxInput = document.createElement('input');
+  fxInput.type = 'checkbox';
+  fxInput.id = 'setting-fx-enabled';
+  fxInput.checked = effectsPreference();
+  fxInput.addEventListener('change', () => {
+    setEffectsEnabled(fxInput.checked);
+    if (fxInput.checked) {
+      triggerGlitch();
+      brandLightning();
+    }
+  });
+  fxLabel.append(fxInput, document.createTextNode(' Visual glitch & lightning effects'));
+  fxField.append(fxLabel);
+  fxSection.append(fxField);
+
+  if (window.__TAURI__) {
+    const windowSection = addSettingsSection('Window');
+    const field = document.createElement('div');
+    field.className = 'field checkbox-field';
+    const label = document.createElement('label');
+    label.htmlFor = 'setting-always-on-top';
+    const pinCheckbox = document.createElement('input');
+    pinCheckbox.type = 'checkbox';
+    pinCheckbox.id = 'setting-always-on-top';
+    pinCheckbox.checked = true;
+    pinCheckbox.addEventListener('change', () => {
+      invoke('set_pin', { enabled: pinCheckbox.checked });
+    });
+    label.append(
+      pinCheckbox,
+      document.createTextNode(' Always on top (character window stays above other windows)'),
+    );
+    field.append(label);
+    windowSection.append(field);
+    Promise.resolve(invoke('pin_state'))
+      .then((pinned) => {
+        if (typeof pinned === 'boolean') pinCheckbox.checked = pinned;
+      })
+      .catch(() => {});
+  }
+
+  const toolsSection = addSettingsSection('Tools');
+  const list = document.createElement('div');
+  list.className = 'tools-list';
+  for (const tool of c.toolsCatalog ?? []) {
+    const row = document.createElement('label');
+    row.className = 'tool-row';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.dataset.path = 'tools.enabled';
+    checkbox.dataset.tool = tool.name;
+    checkbox.checked = Boolean(tool.enabled);
+    const info = document.createElement('span');
+    info.className = 'tool-info';
+    const name = document.createElement('span');
+    name.className = 'tool-name';
+    name.textContent = tool.name;
+    const desc = document.createElement('span');
+    desc.className = 'tool-desc';
+    desc.textContent = tool.description;
+    info.append(name, desc);
+    row.append(checkbox, info);
+    if (tool.caution) {
+      const tag = document.createElement('span');
+      tag.className = 'tool-state caution';
+      tag.textContent = 'runs commands';
+      row.append(tag);
+    } else if (!tool.available) {
+      const stateTag = document.createElement('span');
+      stateTag.className = 'tool-state';
+      stateTag.textContent = tool.gate === 'files' ? 'needs folders' : 'unavailable';
+      row.append(stateTag);
+    }
+    list.append(row);
+  }
+  toolsSection.append(list);
+  const toolsHint = document.createElement('p');
+  toolsHint.className = 'hint';
+  toolsHint.textContent =
+    'Toggles apply immediately after saving. The shell tool runs local commands on this machine; file tools need at least one allowed folder.';
+  toolsSection.append(toolsHint);
+
+  const rows = [
+    ['LLM API key', c.llm.hasApiKey ? 'configured' : 'none'],
+    ['STT API key', c.stt.hasApiKey ? 'configured' : 'none'],
+    ['TTS API key', c.tts.hasApiKey ? 'configured' : 'none'],
+    ['Embeddings', c.embeddings?.configured ? 'remote' : 'local'],
+    ['Character', c.character?.name ?? 'Capri'],
+  ];
+  els.settingsBody.innerHTML = '';
+  for (const [label, value] of rows) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const left = document.createElement('span');
+    left.textContent = label;
+    const right = document.createElement('span');
+    right.textContent = value;
+    row.append(left, right);
+    els.settingsBody.append(row);
+  }
+  updateServiceStatus();
+}
+
+async function saveSettings() {
+  const patch = {};
+  const enabledTools = [];
+  for (const input of els.settingsForm.querySelectorAll('input[data-path]')) {
+    const path = input.dataset.path;
+    if (path === 'tools.enabled') {
+      if (input.checked) enabledTools.push(input.dataset.tool);
+      continue;
+    }
+    const [section, key] = path.split('.');
+    patch[section] ??= {};
+    patch[section][key] = input.type === 'checkbox' ? input.checked : input.value.trim();
+  }
+  patch.tools = { ...(patch.tools ?? {}), enabled: enabledTools };
+  for (const input of els.settingsForm.querySelectorAll('input[data-secret]')) {
+    const value = input.value.trim();
+    if (!value) continue;
+    const [section, key] = input.dataset.secret.split('.');
+    patch[section] ??= {};
+    patch[section][key] = value;
+  }
+  try {
+    const updated = await (
+      await api('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      })
+    ).json();
+    state.config = updated;
+    await loadServices();
+    renderSettings();
+    refreshHealth();
+    els.settingsStatus.textContent = 'Saved.';
+    setTimeout(() => (els.settingsStatus.textContent = ''), 2500);
+  } catch (error) {
+    els.settingsStatus.textContent = String(error.message ?? error);
+  }
+}
+
+// ---- character: personality + communication style ----
+function renderStyleChips() {
+  const character = state.character;
+  if (!character) return;
+  els.styleChips.innerHTML = '';
+  for (const style of character.styles) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'style-chip' + (style.id === character.style ? ' active' : '');
+    button.textContent = style.id;
+    button.title = style.description;
+    button.addEventListener('click', () => setStyle(style.id));
+    els.styleChips.append(button);
+  }
+}
+
+async function loadCharacter() {
+  state.character = await (await api('/api/character')).json();
+  els.personalityText.value = state.character.personality ?? '';
+  renderStyleChips();
+}
+
+async function setStyle(style) {
+  if (!state.character || state.character.style === style) return;
+  const result = await (
+    await api('/api/character/style', {
+      method: 'PUT',
+      body: JSON.stringify({ style }),
+    })
+  ).json();
+  state.character.style = result.style;
+  renderStyleChips();
+}
+
+async function savePersonality() {
+  const text = els.personalityText.value;
+  try {
+    const result = await (
+      await api('/api/character/personality', {
+        method: 'PUT',
+        body: JSON.stringify({ personality: text }),
+      })
+    ).json();
+    state.character.personality = result.personality;
+    els.personalityStatus.textContent = 'Saved.';
+    setTimeout(() => (els.personalityStatus.textContent = ''), 2500);
+  } catch (error) {
+    els.personalityStatus.textContent = String(error.message ?? error);
+  }
+}
+
+async function resetPersonality() {
+  if (!confirm('Reset personality to the default Capri persona?')) return;
+  const result = await (await api('/api/character/personality/reset', { method: 'POST' })).json();
+  state.character.personality = result.personality;
+  els.personalityText.value = result.personality;
+  els.personalityStatus.textContent = 'Reset to default.';
+  setTimeout(() => (els.personalityStatus.textContent = ''), 2500);
+}
+
+// ---- health ----
+async function refreshHealth() {
+  try {
+    const { providers } = await (await api('/api/health')).json();
+    let okCount = 0;
+    for (const dot of document.querySelectorAll('.dot')) {
+      const ok = Boolean(providers[dot.dataset.provider]);
+      dot.classList.toggle('ok', ok);
+      dot.classList.toggle('bad', !ok);
+      if (ok) okCount += 1;
+    }
+    els.statusLabel.textContent = okCount === 3 ? 'online' : `${okCount}/3 online`;
+  } catch {
+    els.statusLabel.textContent = 'core offline';
+  }
+}
+
+function autoResize() {
+  els.input.style.height = 'auto';
+  els.input.style.height = `${Math.min(els.input.scrollHeight, 160)}px`;
+}
+
+function openPanel(panel) {
+  for (const other of [els.memoryPanel, els.settingsPanel]) {
+    if (other !== panel) other.hidden = true;
+  }
+  panel.hidden = !panel.hidden;
+  els.toggleMemory.classList.toggle('active', !els.memoryPanel.hidden);
+  els.toggleSettings.classList.toggle('active', !els.settingsPanel.hidden);
+  if (!panel.hidden && panel === els.memoryPanel) refreshMemory();
+  if (!panel.hidden && panel === els.settingsPanel) {
+    renderSettings();
+    loadServices().then(renderSettings);
+  }
+}
+
+async function init() {
+  applyEffectsClass();
+  scheduleGlitches();
+  const tokenResponse = await fetch(`${API_BASE}/api/token`);
+  if (!tokenResponse.ok) throw new Error('Could not obtain an access token.');
+  state.token = (await tokenResponse.json()).token;
+  state.config = await (await api('/api/config')).json();
+  els.toggleTts.classList.toggle('active', state.ttsOn);
+  await loadServices();
+  renderSettings();
+  await loadCharacter();
+  refreshHealth();
+  setInterval(refreshHealth, 15000);
+
+  state.sessionId = localStorage.getItem('capri.session') || 'default';
+  await refreshSessions();
+  await loadSession(state.sessionId).catch(() => loadSession('default'));
+
+  els.transcript.addEventListener('click', (event) => {
+    const anchor = event.target.closest('a[href]');
+    if (!anchor || !window.__TAURI__) return;
+    event.preventDefault();
+    invoke('open_external', { url: anchor.getAttribute('href') });
+  });
+  els.send.addEventListener('click', () => sendMessage());
+  els.stop.addEventListener('click', stopGenerating);
+  els.attachBtn.addEventListener('click', () => els.fileInput.click());
+  els.fileInput.addEventListener('change', async () => {
+    await addFiles(els.fileInput.files ?? []);
+    els.fileInput.value = '';
+  });
+
+  if (window.__TAURI__ && els.windowControls) {
+    els.winMin.addEventListener('click', () => invoke('minimize_window'));
+    els.winMax.addEventListener('click', () => invoke('toggle_maximize'));
+    els.winClose.addEventListener('click', () => invoke('hide_window'));
+    els.topbar.addEventListener('pointerdown', (event) => {
+      if (event.target.closest('button, select, input, textarea, a')) return;
+      invoke('start_drag');
+    });
+    els.topbar.addEventListener('dblclick', (event) => {
+      if (event.target.closest('button, select, input, textarea, a')) return;
+      invoke('toggle_maximize');
+    });
+  } else if (els.windowControls) {
+    els.windowControls.hidden = true;
+  }
+  els.input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      sendMessage();
+    }
+  });
+  els.input.addEventListener('input', autoResize);
+  els.mic.addEventListener('click', toggleRecording);
+  els.toggleTts.addEventListener('click', () => {
+    state.ttsOn = !state.ttsOn;
+    localStorage.setItem('capri.tts', state.ttsOn ? 'on' : 'off');
+    els.toggleTts.classList.toggle('active', state.ttsOn);
+  });
+  els.sessionSelect.addEventListener('change', () => loadSession(els.sessionSelect.value));
+  els.newChat.addEventListener('click', async () => {
+    const { session } = await (
+      await api('/api/sessions', { method: 'POST', body: JSON.stringify({}) })
+    ).json();
+    await refreshSessions();
+    await loadSession(session.id);
+  });
+  els.resetChat.addEventListener('click', async () => {
+    if (!confirm('Clear this conversation?')) return;
+    await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/reset`, { method: 'POST' });
+    renderHistory([]);
+    resetMood();
+  });
+  els.toggleMemory.addEventListener('click', () => openPanel(els.memoryPanel));
+  els.toggleSettings.addEventListener('click', () => openPanel(els.settingsPanel));
+  els.personalitySave.addEventListener('click', savePersonality);
+  els.personalityReset.addEventListener('click', resetPersonality);
+  els.settingsSave.addEventListener('click', saveSettings);
+  for (const button of document.querySelectorAll('.close-panel')) {
+    button.addEventListener('click', () =>
+      openPanel(document.getElementById(button.dataset.close)),
+    );
+  }
+  els.memoryForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const text = els.memoryText.value.trim();
+    if (!text) return;
+    await api('/api/memory', { method: 'POST', body: JSON.stringify({ text }) });
+    els.memoryText.value = '';
+    refreshMemory();
+  });
+  let memorySearchTimer;
+  els.memorySearch.addEventListener('input', () => {
+    clearTimeout(memorySearchTimer);
+    memorySearchTimer = setTimeout(refreshMemory, 200);
+  });
+  els.memoryImport.addEventListener('click', async () => {
+    try {
+      const result = await (await api('/api/memory/import', { method: 'POST' })).json();
+      memoryStatus(
+        result.imported ? `Imported ${result.imported} fact(s).` : 'Nothing new to import.',
+      );
+      refreshMemory();
+    } catch (error) {
+      memoryStatus(String(error.message ?? error));
+    }
+  });
+  const unlockAudio = () => {
+    try {
+      getAudioContext();
+    } catch {
+      // Audio unavailable.
+    }
+  };
+  window.addEventListener('pointerdown', () => {
+    unlockAudio();
+  });
+  window.addEventListener('keydown', (event) => {
+    unlockAudio();
+    if (event.key === 'Escape') {
+      for (const panel of [els.memoryPanel, els.settingsPanel]) panel.hidden = true;
+      els.toggleMemory.classList.remove('active');
+      els.toggleSettings.classList.remove('active');
+    }
+  });
+  els.input.focus();
+}
+
+init().catch((error) => {
+  document.body.innerHTML = `<pre style="padding:20px;color:#ff9aa8">Failed to start: ${error.message}</pre>`;
+});

@@ -11,3 +11,8 @@ config/*.local.json
 package-lock.json
 config/*lock*
 config/workspace/AGENTS.md
+/lite/data
+/lite/src-tauri/target
+/lite/src-tauri/gen
+/lite/config/*.local.json
+/lite/web/fonts

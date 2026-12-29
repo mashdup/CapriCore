@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { Store } from '../src/store/db.mjs';
+import { AgentCore } from '../src/agent/core.mjs';
+
+function sseResponse(packets) {
+  const encoder = new TextEncoder();
+  const body = new ReadableStream({
+    start(controller) {
+      for (const packet of packets)
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(packet)}\n\n`));
+      controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+      controller.close();
+    },
+  });
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
+function testConfig(overrides = {}) {
+  return {
+    llm: {
+      baseUrl: 'http://mock.local/v1',
+      model: 'mock',
+      temperature: 0.8,
+      maxTokens: 256,
+      timeoutMs: 5000,
+    },
+    stt: { baseUrl: 'http://mock.local/v1' },
+    tts: { baseUrl: 'http://mock.local/v1', voice: 'sophia', format: 'wav' },
+    character: { id: 'capri', name: 'Capri' },
+    tools: { enabled: ['remember', 'recall', 'get_time'], maxIterations: 4 },
+    ...overrides,
+  };
+}
+
+test('runs a tool-calling turn and streams the final reply', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-agent-'));
+  const store = new Store(dir);
+  try {
+    let call = 0;
+    const fetchImpl = async (_url, options) => {
+      call += 1;
+      const body = JSON.parse(options.body);
+      if (call === 1) {
+        // First pass: model decides to call the `remember` tool.
+        assert.ok(body.tools?.some((tool) => tool.function.name === 'remember'));
+        return sseResponse([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_1',
+                      function: {
+                        name: 'remember',
+                        arguments: '{"text":"The owner loves synthwave."}',
+                      },
+                    },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+        ]);
+      }
+      // Second pass: model gives a final answer after receiving the tool result.
+      const toolMessage = body.messages.find((m) => m.role === 'tool');
+      assert.ok(toolMessage, 'tool result should be sent back to the model');
+      assert.match(toolMessage.content, /saved/);
+      return sseResponse([
+        { choices: [{ delta: { content: '[mood:happy]' }, finish_reason: null }] },
+        { choices: [{ delta: { content: 'Locked in, choom.' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    };
+
+    const agent = new AgentCore({
+      config: testConfig(),
+      store,
+      fetchImpl,
+      personality: 'You are Capri.',
+    });
+    const events = [];
+    const result = await agent.runTurn({
+      sessionId: 'default',
+      text: 'I love synthwave',
+      emit: (e) => events.push(e),
+    });
+
+    assert.equal(result.text, 'Locked in, choom.');
+    assert.equal(result.mood, 'happy');
+
+    // The remember tool actually wrote to memory.
+    const facts = store.listFacts();
+    assert.equal(facts.length, 1);
+    assert.equal(facts[0].text, 'The owner loves synthwave.');
+
+    // Streaming + tool events were emitted.
+    assert.ok(
+      events.some((e) => e.type === 'tool' && e.name === 'remember' && e.status === 'done' && e.ok),
+    );
+    assert.ok(events.some((e) => e.type === 'delta' && e.text.includes('Locked in')));
+    assert.ok(events.some((e) => e.type === 'done'));
+
+    // Stored assistant message excludes the mood tag.
+    const history = store.messages('default');
+    assert.equal(history.at(-1).content, 'Locked in, choom.');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('bare [mood] tag is parsed and stripped, other brackets are preserved', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-agent-'));
+  const store = new Store(dir);
+  try {
+    let call = 0;
+    const fetchImpl = async () => {
+      call += 1;
+      const content = call === 1 ? '[playful] Hey there, choom.' : '[note] this stays.';
+      return sseResponse([
+        { choices: [{ delta: { content }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    };
+    const agent = new AgentCore({
+      config: testConfig(),
+      store,
+      fetchImpl,
+      personality: 'You are Capri.',
+    });
+
+    const first = await agent.runTurn({ sessionId: 'default', text: 'hi' });
+    assert.equal(first.mood, 'playful');
+    assert.equal(first.text, 'Hey there, choom.');
+
+    const second = await agent.runTurn({ sessionId: 'default', text: 'again' });
+    assert.equal(second.mood, null);
+    assert.equal(second.text, '[note] this stays.');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plain reply without tools streams content', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-agent-'));
+  const store = new Store(dir);
+  try {
+    const fetchImpl = async () =>
+      sseResponse([
+        { choices: [{ delta: { content: 'Hey there.' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    const agent = new AgentCore({
+      config: testConfig(),
+      store,
+      fetchImpl,
+      personality: 'You are Capri.',
+    });
+    const result = await agent.runTurn({ sessionId: 'default', text: 'hi' });
+    assert.equal(result.text, 'Hey there.');
+    assert.equal(result.mood, null);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('regenerate reuses the last user message and replaces the reply', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-agent-'));
+  const store = new Store(dir);
+  try {
+    store.ensureSession({ id: 'default' });
+    store.addMessage('default', 'user', 'hello there');
+    store.addMessage('default', 'assistant', 'old reply');
+
+    let calls = 0;
+    const fetchImpl = async (_url, options) => {
+      calls += 1;
+      const body = JSON.parse(options.body);
+      // No new user message is appended during regenerate.
+      const users = body.messages.filter((m) => m.role === 'user');
+      assert.equal(users.length, 1);
+      assert.equal(users[0].content, 'hello there');
+      return sseResponse([
+        { choices: [{ delta: { content: 'fresh reply' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    };
+
+    const agent = new AgentCore({
+      config: testConfig(),
+      store,
+      fetchImpl,
+      personality: 'You are Capri.',
+    });
+    const result = await agent.runTurn({ sessionId: 'default', text: '', appendUser: false });
+    assert.equal(result.text, 'fresh reply');
+    assert.equal(calls, 1);
+
+    const messages = store.messages('default');
+    assert.deepEqual(
+      messages.map((m) => [m.role, m.content]),
+      [
+        ['user', 'hello there'],
+        ['assistant', 'fresh reply'],
+      ],
+    );
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('client stop (abort) saves the partial reply', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-agent-'));
+  const store = new Store(dir);
+  try {
+    const encoder = new TextEncoder();
+    const fetchImpl = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({ choices: [{ delta: { content: 'partial reply' }, finish_reason: null }] })}\n\n`,
+              ),
+            );
+          },
+          pull(controller) {
+            controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    const agent = new AgentCore({
+      config: testConfig(),
+      store,
+      fetchImpl,
+      personality: 'You are Capri.',
+    });
+    const result = await agent.runTurn({ sessionId: 'default', text: 'hi' });
+    assert.equal(result.aborted, true);
+    assert.equal(result.text, 'partial reply');
+    assert.deepEqual(
+      store.messages('default').map((m) => [m.role, m.content]),
+      [
+        ['user', 'hi'],
+        ['assistant', 'partial reply'],
+      ],
+    );
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tool toggles apply dynamically without recreating the agent', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-agent-'));
+  const store = new Store(dir);
+  try {
+    const cfg = testConfig();
+    cfg.tools.enabled = ['get_time'];
+    const agent = new AgentCore({
+      config: cfg,
+      store,
+      fetchImpl: async () => new Response(''),
+      personality: 'You are Capri.',
+    });
+    assert.deepEqual(agent.availableToolNames(), ['get_time']);
+
+    cfg.tools.enabled = ['get_time', 'calculator'];
+    assert.deepEqual(agent.availableToolNames(), ['get_time', 'calculator']);
+
+    cfg.tools.enabled = ['get_time', 'shell'];
+    assert.ok(agent.availableToolNames().includes('shell'));
+    cfg.tools.enabled = ['get_time'];
+    assert.ok(!agent.availableToolNames().includes('shell'));
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

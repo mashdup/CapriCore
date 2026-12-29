@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8765
+  },
+  "llm": {
+    "baseUrl": "http://alfie.local:8080/v1",
+    "apiKey": "",
+    "model": "qwen4-35b-a3b-abliterated-ud-q6",
+    "temperature": 0.8,
+    "maxTokens": 1024,
+    "timeoutMs": 120000
+  },
+  "stt": {
+    "baseUrl": "http://alfie.local:8007/v1",
+    "apiKey": "",
+    "model": "",
+    "language": "",
+    "timeoutMs": 120000
+  },
+  "tts": {
+    "baseUrl": "http://alfie.local:8090/v1",
+    "apiKey": "",
+    "model": "",
+    "voice": "capri",
+    "format": "wav",
+    "timeoutMs": 120000
+  },
+  "embeddings": {
+    "baseUrl": "",
+    "apiKey": "",
+    "model": ""
+  },
+  "memory": {
+    "autoExtract": true,
+    "semanticRecall": true
+  },
+  "context": {
+    "maxHistoryMessages": 24,
+    "maxContextChars": 24000,
+    "keepRecentMessages": 8,
+    "summarize": true
+  },
+  "files": {
+    "allowedDirs": []
+  },
+  "shell": {
+    "cwd": "",
+    "allowedCommands": [],
+    "timeoutMs": 15000
+  },
+  "character": {
+    "id": "capri",
+    "name": "Capri"
+  },
+  "storage": {
+    "dir": "data"
+  },
+  "personalityFile": "../config/workspace/PERSONALITY.md",
+  "tools": {
+    "enabled": [
+      "remember",
+      "recall",
+      "forget",
+      "get_time",
+      "calculator",
+      "web_search",
+      "http_get",
+      "file_list",
+      "file_read",
+      "file_write"
+    ],
+    "maxIterations": 6
+  }
+}
