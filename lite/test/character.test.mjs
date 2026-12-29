@@ -99,6 +99,7 @@ test('system prompt combines persona, style, memory, tools and mood guidance', (
   );
   assert.match(prompt, /remember, recall/);
   assert.match(prompt, /persist across restarts/);
+  assert.match(prompt, /CALL THE TOOL IMMEDIATELY/);
   assert.match(prompt, /\[mood:happy\|playful\|curious/);
 });
 

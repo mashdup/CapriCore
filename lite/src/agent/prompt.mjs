@@ -39,7 +39,13 @@ export function buildSystemPrompt({
     sections.push(
       [
         'TOOLS:',
-        `You can call these tools when useful: ${toolNames.join(', ')}.`,
+        `You have these tools available: ${toolNames.join(', ')}.`,
+        'Tool rules:',
+        '- When the owner asks for something a tool can do (run a shell command, read/write files, check the time, do math, search the web, look at the screen, remember/recall), CALL THE TOOL IMMEDIATELY in the same reply. Do not ask for permission first and do not offer to do it — just do it.',
+        '- Never reply with "I can do that", "want me to?" or a plan to use a tool without actually calling it. If you intend to use a tool, the tool call must be in this reply.',
+        '- If the owner repeats or rephrases a request, that means they want the tool run now: call it.',
+        '- Only pause for confirmation before destructive or irreversible actions (for example deleting or overwriting the owner’s files); for everything else, act first.',
+        '- After a tool returns, answer directly using its result. Never claim you ran a tool when you did not.',
         '- Use `remember` for durable facts the owner shares (name, preferences, important dates). Saved facts persist across restarts.',
         '- Use `recall` before answering when the owner references something from the past.',
         '- Use `look_at_screen` when the owner asks what is on their screen or about something visual on their desktop.',

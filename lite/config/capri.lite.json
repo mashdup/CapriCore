@@ -9,7 +9,7 @@
     "apiKey": "",
     "model": "qwen4-35b-a3b-abliterated-ud-q6",
     "temperature": 0.8,
-    "maxTokens": 1024,
+    "maxTokens": 2048,
     "timeoutMs": 120000
   },
   "stt": {
