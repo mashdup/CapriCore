@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -10,6 +11,17 @@ const trimSlash = (value) => String(value ?? '').replace(/\/+$/, '');
 function clampInt(value, min, max, fallback) {
   const n = Number(value);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
+}
+
+function defaultBlockedDirs() {
+  const home = os.homedir();
+  const dirs = [path.join(home, '.ssh'), path.join(home, '.gnupg'), path.join(home, '.aws')];
+  if (process.platform === 'win32') {
+    const windir = process.env.WINDIR || path.join(process.env.SystemRoot || 'C:\\', 'Windows');
+    dirs.push(path.join(windir, 'System32'));
+    if (process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'Microsoft', 'Credentials'));
+  }
+  return dirs;
 }
 
 function readJson(file) {
@@ -75,9 +87,17 @@ export function loadConfig({ configPath } = {}) {
   if (embeddings.baseUrl) embeddings.baseUrl = trimSlash(embeddings.baseUrl);
 
   // Normalise structured settings so tools can rely on their shapes.
-  merged.files = { allowedDirs: [], ...(merged.files ?? {}) };
+  const filesInput = merged.files ?? {};
+  const hadBlockedDirs = filesInput.blockedDirs !== undefined;
+  merged.files = { allowedDirs: [], ...filesInput };
   if (!Array.isArray(merged.files.allowedDirs))
     merged.files.allowedDirs = String(merged.files.allowedDirs ?? '')
+      .split(/[\n,]/)
+      .map((dir) => dir.trim())
+      .filter(Boolean);
+  if (!hadBlockedDirs) merged.files.blockedDirs = defaultBlockedDirs();
+  else if (!Array.isArray(merged.files.blockedDirs))
+    merged.files.blockedDirs = String(merged.files.blockedDirs ?? '')
       .split(/[\n,]/)
       .map((dir) => dir.trim())
       .filter(Boolean);
@@ -190,7 +210,10 @@ export function publicConfig(config) {
       shellAvailable: config.shell?.enabled === true,
       fileAccessConfigured: (config.files?.allowedDirs ?? []).length > 0,
     },
-    files: { allowedDirs: config.files?.allowedDirs ?? [] },
+    files: {
+      allowedDirs: config.files?.allowedDirs ?? [],
+      blockedDirs: config.files?.blockedDirs ?? [],
+    },
     shell: { cwd: config.shell?.cwd ?? '' },
     browser: {
       timeoutMs: config.browser?.timeoutMs ?? 30000,
@@ -335,15 +358,23 @@ export function applyConfigPatch(config, patch) {
       set('embeddings', 'apiKey', validKey(patch.embeddings.apiKey, 'Embeddings'));
   }
   if (patch?.files) {
+    const parseDirs = (value) =>
+      (Array.isArray(value) ? value : String(value ?? '').split(/[\n,]/))
+        .map((dir) => String(dir ?? '').trim())
+        .filter(Boolean);
     if (patch.files.allowedDirs !== undefined) {
-      const raw = Array.isArray(patch.files.allowedDirs)
-        ? patch.files.allowedDirs
-        : String(patch.files.allowedDirs ?? '').split(/[\n,]/);
-      const dirs = raw.map((dir) => String(dir ?? '').trim()).filter(Boolean);
+      const dirs = parseDirs(patch.files.allowedDirs);
       if (dirs.length > 20) throw invalid('Too many allowed folders (max 20).');
       if (dirs.some((dir) => dir.length > 500)) throw invalid('Folder path is too long.');
       config.files = { ...(config.files ?? {}), allowedDirs: dirs };
-      applied.files = { allowedDirs: dirs };
+      applied.files = { ...(applied.files ?? {}), allowedDirs: dirs };
+    }
+    if (patch.files.blockedDirs !== undefined) {
+      const dirs = parseDirs(patch.files.blockedDirs);
+      if (dirs.length > 50) throw invalid('Too many blocked folders (max 50).');
+      if (dirs.some((dir) => dir.length > 500)) throw invalid('Folder path is too long.');
+      config.files = { ...(config.files ?? {}), blockedDirs: dirs };
+      applied.files = { ...(applied.files ?? {}), blockedDirs: dirs };
     }
   }
   if (patch?.shell) {

@@ -464,7 +464,7 @@ test('edit tool edits files safely and load_skill loads on-demand skills', async
       files: { allowedDirs: [allowed] },
       skills: { dirs: [] },
     };
-    assert.equal(isToolAvailable('edit', { files: { allowedDirs: [] } }), false);
+    assert.equal(isToolAvailable('edit', { files: { allowedDirs: [] } }), true);
     assert.equal(isToolAvailable('edit', config), true);
     const path1 = path.join(allowed, 'file.txt');
 

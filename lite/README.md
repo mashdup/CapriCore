@@ -153,9 +153,24 @@ the active style is injected into every system prompt.
 - **Attachments / vision** — attach up to 4 images or text files per message (📎). Images
   are downscaled client-side and sent as OpenAI `image_url` parts to the multimodal model;
   text files are inlined. Attachments are stored with the message and reused on regenerate.
-- **File access** (`files.allowedDirs`) — scoped `file_list` / `file_read` / `file_write`
-  tools; paths are resolved and checked (realpath) to stay inside the allowed folders.
-  Disabled until at least one folder is added in **Settings → Allowed folders**.
+- **File access** (`files.allowedDirs` whitelist + `files.blockedDirs` blacklist) — `file_list`,
+  `file_read`, `file_write` and `edit` are always available and classify every path against
+  the lists (paths are canonicalised through realpath so symlinks/junctions can't escape):
+  - **Empty whitelist** → all folders are allowed **except** the blocked list (no prompts).
+  - **Non-empty whitelist** → inside whitelisted folders is allowed; blocked folders are
+    **hard-denied** (blacklist always wins over whitelist, even under an allowed parent);
+    anything outside both asks for **approval**.
+  - **Approval flow** — the tool call pauses and the chat streams an `approval_request`
+    event with an inline card: **Allow once**, **Allow folder** (adds the canonical folder to
+    the whitelist and persists it to `config/capri.lite.local.json`), or **Deny**.
+    Decisions are recorded as `approval` events in the session log; Stop aborts a pending
+    request; timeout (120s) denies; non-streaming API calls auto-deny. Blocked entries are
+    hidden from `file_list` results.
+  - Default blacklist (when `files.blockedDirs` is not set): `~/.ssh`, `~/.gnupg`, `~/.aws`,
+    plus `%WINDIR%\System32` and `%APPDATA%\Microsoft\Credentials` on Windows. Set
+    `blockedDirs: []` explicitly to disable defaults. Relative paths resolve against the
+    first whitelisted folder, or the data folder when the whitelist is empty. Shell access is
+    governed separately (allowedCommands + guard extension).
 - **Shell** (disabled by default) — the `shell` tool runs local commands with a timeout and
   optional `shell.allowedCommands` prefixes. Enable it with the **shell** toggle in
   **Settings → Tools** (or `CAPRI_LITE_SHELL=1`).
@@ -334,6 +349,7 @@ The core listens on `127.0.0.1` only and is locked down:
 | `POST`                 | `/api/vault/lock`                  | Lock and clear private replies                                                                      |
 | `POST`                 | `/api/vault/password`              | `{ current, next }` — re-key the vault                                                              |
 | `POST`                 | `/api/activity`                    | UI activity ping (keeps initiative quiet while the owner interacts)                                 |
+| `POST`                 | `/api/approvals/:id`               | `{ decision: once                                                                                   | folder | deny }` — resolve a pending file-access approval |
 | `POST`                 | `/api/steer`                       | `{ sessionId, text }` — queue steering for the active turn (`{ queued }`)                           |
 | `POST`                 | `/api/sessions/:id/compact`        | Compact the session event log into a compaction entry                                               |
 | `POST`                 | `/api/avatar/tap`                  | `{ part }` — register a character tap → reaction (`level`, `line`, `mood`, `broken`)                |
@@ -385,6 +401,7 @@ lite/
     providers/tts.mjs       /audio/speech
     store/db.mjs            SQLite sessions, messages, attachments, summaries, FTS5 memory
     memory.mjs              dedupe, embeddings, hybrid recall, auto-extract, summarize
+    files-policy.mjs        whitelist/blacklist path policy + approval classification
     vault.mjs               encrypted private notes + private conversation (AES-256-GCM, scrypt)
     diff.mjs                line-based unified diff for edit/file_write
     skills.mjs              SKILL.md discovery + on-demand skill registry

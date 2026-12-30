@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { createServer } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -186,6 +186,7 @@ export function createApp({
   token,
   vault: injectedVault,
   initiative: injectedInitiative,
+  persistOverrides = saveLocalOverrides,
 }) {
   if (!token || typeof token !== 'string') throw new Error('An access token is required.');
   const port = config.server?.port;
@@ -243,6 +244,54 @@ export function createApp({
   let activeChats = 0;
   let activeSessionId = 'default';
   const activeTurns = new Map();
+  const pendingApprovals = new Map();
+
+  /** Creates an approval requester bound to one turn's event stream. */
+  function createApprovalRequester({ sessionId, emit, signal, interactive }) {
+    const record = (request, decision, reason = null) => {
+      if (!store.addEntry) return;
+      store.addEntry(sessionId, {
+        kind: 'event',
+        role: 'assistant',
+        content: '',
+        data: {
+          type: 'approval',
+          tool: request.tool,
+          mode: request.mode,
+          path: request.path,
+          folder: request.folder,
+          requested: request.requested,
+          decision,
+          ...(reason ? { reason } : {}),
+        },
+      });
+    };
+    return (request) =>
+      new Promise((resolve) => {
+        if (!interactive) {
+          record(request, 'deny', 'non_interactive');
+          resolve('deny');
+          return;
+        }
+        const id = randomUUID();
+        let settled = false;
+        const finish = (decision, reason = null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          pendingApprovals.delete(id);
+          record(request, decision, reason);
+          resolve(decision);
+        };
+        const timer = setTimeout(() => finish('deny', 'timeout'), 120000);
+        timer.unref?.();
+        const onAbort = () => finish('deny', 'aborted');
+        signal?.addEventListener('abort', onAbort, { once: true });
+        pendingApprovals.set(id, { request, sessionId, decide: finish });
+        emit({ type: 'approval_request', request: { id, ...request } });
+      });
+  }
   const initiative =
     injectedInitiative ??
     new InitiativeService({
@@ -395,7 +444,7 @@ export function createApp({
       if (req.method === 'PUT' && pathname === '/api/config') {
         const body = await readJson(req);
         const applied = applyConfigPatch(config, body);
-        if (Object.keys(applied).length) saveLocalOverrides(applied);
+        if (Object.keys(applied).length) persistOverrides(applied);
         if (applied.vault?.autoLockMinutes !== undefined) {
           vault.idleMs = applied.vault.autoLockMinutes * 60_000;
           if (vault.snapshot().unlocked) vault.touch();
@@ -498,6 +547,38 @@ export function createApp({
       }
 
       // ---- chat ----
+      const approvalMatch = /^\/api\/approvals\/([^/]+)$/.exec(pathname);
+      if (approvalMatch && req.method === 'POST') {
+        const pending = pendingApprovals.get(approvalMatch[1]);
+        if (!pending)
+          return sendJson(res, 404, { error: 'Approval request not found or already resolved.' });
+        const body = await readJson(req);
+        const decision = body.decision;
+        if (!['once', 'folder', 'deny'].includes(decision))
+          return sendJson(res, 400, { error: 'decision must be once, folder or deny.' });
+        if (decision === 'folder') {
+          const folder = pending.request.folder;
+          if (folder) {
+            const current = Array.isArray(config.files?.allowedDirs)
+              ? config.files.allowedDirs
+              : [];
+            if (!current.includes(folder)) {
+              const next = [...current, folder];
+              if (next.length > 20)
+                return sendJson(res, 400, { error: 'Too many allowed folders (max 20).' });
+              const applied = applyConfigPatch(config, { files: { allowedDirs: next } });
+              persistOverrides(applied);
+            }
+          }
+        }
+        pending.decide(decision);
+        return sendJson(res, 200, {
+          ok: true,
+          decision,
+          allowedDirs: config.files?.allowedDirs ?? [],
+        });
+      }
+
       // Steering: queue text into a running turn; applied before the next model call.
       if (req.method === 'POST' && pathname === '/api/steer') {
         const body = await readJson(req);
@@ -601,6 +682,12 @@ export function createApp({
               attachments,
               ambient,
               steer,
+              approve: createApprovalRequester({
+                sessionId,
+                emit: (event) => events.push(event),
+                signal: null,
+                interactive: false,
+              }),
             });
             const lateSteering = runtime.queue.splice(0);
             return sendJson(res, 200, {
@@ -636,6 +723,12 @@ export function createApp({
             attachments,
             ambient,
             steer,
+            approve: createApprovalRequester({
+              sessionId,
+              emit: write,
+              signal: controller.signal,
+              interactive: true,
+            }),
           });
           const lateSteering = runtime.queue.splice(0);
           if (lateSteering.length) write({ type: 'steering_late', messages: lateSteering });

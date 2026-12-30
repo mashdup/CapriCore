@@ -156,3 +156,25 @@ test('applyConfigPatch validates avatar and initiative settings', () => {
     /30–1800 seconds/,
   );
 });
+
+test('files blockedDirs and whitelist patch validation', () => {
+  const config = { files: { allowedDirs: [], blockedDirs: [] } };
+  const applied = applyConfigPatch(config, {
+    files: { allowedDirs: 'folder-a, folder-b', blockedDirs: 'vault, keys\narchive' },
+  });
+  assert.deepEqual(config.files.allowedDirs, ['folder-a', 'folder-b']);
+  assert.deepEqual(config.files.blockedDirs, ['vault', 'keys', 'archive']);
+  assert.deepEqual(applied.files.blockedDirs, config.files.blockedDirs);
+  assert.throws(
+    () =>
+      applyConfigPatch(config, {
+        files: { blockedDirs: Array.from({ length: 51 }, (_, index) => `dir-${index}`) },
+      }),
+    /Too many blocked folders/,
+  );
+  assert.throws(
+    () =>
+      applyConfigPatch(config, { files: { allowedDirs: Array.from({ length: 21 }, () => 'x') } }),
+    /Too many allowed folders/,
+  );
+});

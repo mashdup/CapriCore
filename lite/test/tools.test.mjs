@@ -81,30 +81,73 @@ test('file tools stay inside allowed folders', async () => {
     const listed = await TOOLS.file_list.execute({ path: '.' }, { config });
     assert.ok(listed.entries.some((entry) => entry.name === 'notes'));
 
+    // With a whitelist set, paths outside it need approval; without a handler they fail.
     await assert.rejects(
       () => TOOLS.file_read.execute({ path: outside }, { config }),
-      /outside the allowed folders/,
+      /needs owner approval/,
     );
     await assert.rejects(
       () => TOOLS.file_read.execute({ path: '../outside.txt' }, { config }),
-      /outside the allowed folders/,
+      /needs owner approval/,
+    );
+    // An approval callback can allow once.
+    const approved = await TOOLS.file_read.execute(
+      { path: outside },
+      { config, approve: async () => 'once' },
+    );
+    assert.equal(approved.text, 'secret');
+    // Denied approval fails.
+    await assert.rejects(
+      () => TOOLS.file_read.execute({ path: outside }, { config, approve: async () => 'deny' }),
+      /Access denied by the owner/,
     );
 
-    assert.equal(isToolAvailable('file_read', { files: { allowedDirs: [] } }), false);
+    // Empty whitelist allows all folders except blocked ones.
+    const openConfig = { files: { allowedDirs: [], blockedDirs: [] } };
+    assert.equal(isToolAvailable('file_read', openConfig), true);
     assert.equal(isToolAvailable('file_read', config), true);
-    assert.equal(
-      openAiTools(['file_read', 'calculator'], { files: { allowedDirs: [] } }).length,
-      1,
+    assert.equal(openAiTools(['file_read', 'calculator'], openConfig).length, 2);
+    const outsideRead = await TOOLS.file_read.execute({ path: outside }, { config: openConfig });
+    assert.equal(outsideRead.text, 'secret');
+
+    // Blocked folders win over both allow-all and whitelist.
+    const blockedConfig = {
+      files: { allowedDirs: [allowed], blockedDirs: [allowed] },
+    };
+    await assert.rejects(
+      () => TOOLS.file_read.execute({ path: 'notes/todo.txt' }, { config: blockedConfig }),
+      /blocked folder/,
     );
+    // Blocked entries are hidden from listings.
+    const hiddenConfig = { files: { allowedDirs: [], blockedDirs: [path.join(root, 'allowed')] } };
+    const rootList = await TOOLS.file_list.execute({ path: root }, { config: hiddenConfig });
+    assert.ok(!rootList.entries.some((entry) => entry.name === 'allowed'));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('resolveScopedPath rejects when file access is not configured', () => {
+test('resolveScopedPath allows all when the whitelist is empty and blocks the blacklist', () => {
+  const allowed = resolveScopedPath(
+    { dataDir: tmpdir(), files: { allowedDirs: [], blockedDirs: [] } },
+    'x.txt',
+  );
+  assert.equal(allowed, path.join(tmpdir(), 'x.txt'));
   assert.throws(
-    () => resolveScopedPath({ files: { allowedDirs: [] } }, 'x.txt'),
-    /not configured/i,
+    () =>
+      resolveScopedPath(
+        { dataDir: tmpdir(), files: { allowedDirs: [tmpdir()], blockedDirs: [] } },
+        path.join(tmpdir(), '..', 'escape.txt'),
+      ),
+    /outside the allowed folders/,
+  );
+  assert.throws(
+    () =>
+      resolveScopedPath(
+        { files: { allowedDirs: [], blockedDirs: [tmpdir()] } },
+        path.join(tmpdir(), 'secret.txt'),
+      ),
+    /blocked folder/,
   );
 });
 

@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 /** OpenAI function-calling tools exposed to the model. */
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { captureScreen } from '../screen.mjs';
 import { createSkillRegistry } from '../skills.mjs';
 import { createUnifiedDiff } from '../diff.mjs';
+import { authorizePath, isBlockedPath, resolveScopedPath } from '../files-policy.mjs';
+
+export { resolveScopedPath };
 import {
   browsePage,
   browseScreenshot,
@@ -300,41 +295,6 @@ async function searchWeb(query, maxResults = 5, fetchImpl = fetch, signal) {
 }
 
 // ---- scoped file access ----
-function realDir(dir) {
-  try {
-    return realpathSync(dir);
-  } catch {
-    return path.resolve(dir);
-  }
-}
-
-export function resolveScopedPath(config, requested) {
-  const dirs = (config?.files?.allowedDirs ?? [])
-    .map((dir) => String(dir ?? '').trim())
-    .filter(Boolean)
-    .map((dir) => path.resolve(dir));
-  if (!dirs.length)
-    throw new Error(
-      'File access is not configured. Add allowed folders in Settings → File access.',
-    );
-  const target = path.isAbsolute(requested)
-    ? path.resolve(requested)
-    : path.resolve(dirs[0], requested);
-  let probe = target;
-  while (!existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-  const resolvedProbe = realDir(probe);
-  const inside = dirs.some((dir) => {
-    const relative = path.relative(realDir(dir), resolvedProbe);
-    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
-  });
-  if (!inside) throw new Error('Path is outside the allowed folders.');
-  return target;
-}
-
 function runShell(command, config, dataDir, signal) {
   return new Promise((resolve) => {
     if (signal?.aborted) {
@@ -710,12 +670,21 @@ export const TOOLS = {
       },
       required: [],
     },
-    async execute({ path: dir = '.', limit = 100 }, { config }) {
-      const target = resolveScopedPath(config, dir);
+    async execute({ path: dir = '.', limit = 100 }, { config, approve, signal }) {
+      const target = (
+        await authorizePath(config, dir, {
+          tool: 'file_list',
+          mode: 'read',
+          approve,
+          signal,
+          directory: true,
+        })
+      ).target;
       const stat = statSync(target);
       if (!stat.isDirectory()) throw new Error('Not a directory.');
       const max = Math.min(200, Math.max(1, Number(limit) || 100));
       const entries = readdirSync(target, { withFileTypes: true })
+        .filter((entry) => !isBlockedPath(config, path.join(target, entry.name)))
         .slice(0, max)
         .map((entry) => {
           let size = null;
@@ -751,8 +720,10 @@ export const TOOLS = {
       },
       required: ['path'],
     },
-    async execute({ path: file, maxBytes = 100000 }, { config }) {
-      const target = resolveScopedPath(config, file);
+    async execute({ path: file, maxBytes = 100000 }, { config, approve, signal }) {
+      const target = (
+        await authorizePath(config, file, { tool: 'file_read', mode: 'read', approve, signal })
+      ).target;
       const stat = statSync(target);
       if (!stat.isFile()) throw new Error('Not a file.');
       const cap = Math.min(200000, Math.max(1, Number(maxBytes) || 100000));
@@ -783,10 +754,12 @@ export const TOOLS = {
       },
       required: ['path', 'content'],
     },
-    async execute({ path: file, content }, { config }) {
+    async execute({ path: file, content }, { config, approve, signal }) {
       const text = String(content ?? '');
       if (text.length > 200000) throw new Error('Content is too large (max 200 KB).');
-      const target = resolveScopedPath(config, file);
+      const target = (
+        await authorizePath(config, file, { tool: 'file_write', mode: 'write', approve, signal })
+      ).target;
       const existed = existsSync(target);
       let before = '';
       let canDiff = !existed;
@@ -891,7 +864,7 @@ export const TOOLS = {
       },
       required: ['path', 'oldText', 'newText'],
     },
-    async execute({ path: file, oldText, newText, replaceAll }, { config, signal }) {
+    async execute({ path: file, oldText, newText, replaceAll }, { config, approve, signal }) {
       signal?.throwIfAborted?.();
       const find = String(oldText ?? '');
       const replace = String(newText ?? '');
@@ -899,7 +872,9 @@ export const TOOLS = {
       if (find === replace) throw new Error('oldText and newText are identical.');
       if (find.length > 20000 || replace.length > 20000)
         throw new Error('Edit text is too large (max 20 KB each).');
-      const target = resolveScopedPath(config, file);
+      const target = (
+        await authorizePath(config, file, { tool: 'edit', mode: 'write', approve, signal })
+      ).target;
       const stat = statSync(target);
       if (!stat.isFile()) throw new Error('Not a file.');
       const text = readFileSync(target, 'utf8');
@@ -964,8 +939,7 @@ export const TOOLS = {
 
 export function isToolAvailable(name, config) {
   if (!Object.hasOwn(TOOLS, name)) return false;
-  if (name.startsWith('file_') || name === 'edit')
-    return Array.isArray(config?.files?.allowedDirs) && config.files.allowedDirs.length > 0;
+  if (name.startsWith('file_') || name === 'edit') return true;
   if (name === 'browse' || name.startsWith('browse_')) return isBrowserAvailable(config);
   return true;
 }

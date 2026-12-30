@@ -469,6 +469,14 @@ function renderEntryHistory(entries, messages = []) {
               } ${step.title}`,
           )
           .join(' · ')}`;
+      } else if (item.type === 'approval') {
+        const info = item.data ?? {};
+        const allowed = info.decision === 'once' || info.decision === 'folder';
+        row.className = `trace-approval ${allowed ? 'allowed' : 'denied'}`;
+        const verb = info.mode === 'write' ? 'write' : 'read';
+        row.textContent = allowed
+          ? `✓ ${info.decision === 'folder' ? `Allowed folder ${info.folder}` : 'Approved once'} · ${verb} ${info.path}`
+          : `⛔ Denied${info.reason ? ` (${info.reason})` : ''} · ${verb} ${info.path}`;
       } else {
         row.className = `trace-tool done${item.ok === false ? ' fail' : ''}`;
         row.textContent = `${item.ok === false ? '✕' : '✓'} ${item.name}`;
@@ -549,6 +557,10 @@ function renderEntryHistory(entries, messages = []) {
     }
     if (entry.kind === 'event' && entry.data?.type === 'todo') {
       pendingTrace.push({ type: 'todo', items: entry.data.items ?? [] });
+      continue;
+    }
+    if (entry.kind === 'event' && entry.data?.type === 'approval') {
+      pendingTrace.push({ type: 'approval', data: entry.data });
       continue;
     }
     if (entry.kind === 'message' && entry.role === 'assistant') {
@@ -983,6 +995,61 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
             } else {
               chip.textContent = `🔧 ${event.name}`;
             }
+            scrollToBottom();
+          } else if (event.type === 'approval_request') {
+            const request = event.request ?? {};
+            const card = document.createElement('div');
+            card.className = 'approval-card';
+            const title = document.createElement('div');
+            title.className = 'approval-title';
+            title.textContent = `🔐 Capri needs approval to ${request.mode === 'write' ? 'write' : 'read'} ${request.path}`;
+            const actions = document.createElement('div');
+            actions.className = 'approval-actions';
+            const feedback = document.createElement('div');
+            feedback.className = 'approval-feedback';
+            const submit = async (decision) => {
+              for (const button of actions.querySelectorAll('button')) button.disabled = true;
+              try {
+                const response = await api(`/api/approvals/${encodeURIComponent(request.id)}`, {
+                  method: 'POST',
+                  body: JSON.stringify({ decision }),
+                });
+                const data = await response.json();
+                if (decision === 'folder' && Array.isArray(data.allowedDirs)) {
+                  if (!state.config) state.config = {};
+                  state.config.files = {
+                    ...(state.config.files ?? {}),
+                    allowedDirs: data.allowedDirs,
+                  };
+                }
+                actions.remove();
+                feedback.textContent =
+                  decision === 'once'
+                    ? 'Allowed once.'
+                    : decision === 'folder'
+                      ? `Allowed folder: ${request.folder}`
+                      : 'Denied.';
+                feedback.classList.add(decision === 'deny' ? 'denied' : 'allowed');
+              } catch (error) {
+                for (const button of actions.querySelectorAll('button')) button.disabled = false;
+                feedback.textContent = String(error.message ?? error);
+              }
+            };
+            const makeButton = (text, decision) => {
+              const button = document.createElement('button');
+              button.type = 'button';
+              button.className = decision === 'deny' ? 'ghost' : '';
+              button.textContent = text;
+              button.addEventListener('click', () => void submit(decision));
+              return button;
+            };
+            actions.append(
+              makeButton('Allow once', 'once'),
+              makeButton(`Allow folder: ${request.folder}`, 'folder'),
+              makeButton('Deny', 'deny'),
+            );
+            card.append(title, actions, feedback);
+            ensureTrace().append(card);
             scrollToBottom();
           } else if (event.type === 'steering_late') {
             lateSteering = Array.isArray(event.messages) ? event.messages : [];
@@ -2280,10 +2347,21 @@ function renderSettings() {
   const access = addSettingsSection('Access');
   addTextField(
     access,
-    'Allowed folders (file access)',
+    'Allowed folders (whitelist, comma-separated — empty allows all except blocked)',
     'files.allowedDirs',
     (c.files?.allowedDirs ?? []).join(', '),
   );
+  addTextField(
+    access,
+    'Blocked folders (always denied, comma-separated)',
+    'files.blockedDirs',
+    (c.files?.blockedDirs ?? []).join(', '),
+  );
+  const accessHint = document.createElement('p');
+  accessHint.className = 'hint';
+  accessHint.textContent =
+    'Allowed list empty: file tools may use any folder except blocked ones. Allowed list set: folders inside are allowed, blocked folders are always denied, and reading/writing elsewhere asks for your approval (Allow once / Allow folder / Deny). Relative paths resolve against the first allowed folder, or the data folder when the list is empty. Shell access is governed separately.';
+  access.append(accessHint);
   addTextField(access, 'Shell working directory (optional)', 'shell.cwd', c.shell?.cwd ?? '');
 
   const memorySection = addSettingsSection('Memory');
@@ -2397,7 +2475,7 @@ function renderSettings() {
   const toolsHint = document.createElement('p');
   toolsHint.className = 'hint';
   toolsHint.textContent =
-    'Toggles apply immediately after saving. The shell tool runs local commands on this machine; file tools need at least one allowed folder; browse tools need Blood Browser installed.';
+    'Toggles apply immediately after saving. The shell tool runs local commands on this machine; file tools follow the allowed/blocked folders and ask for approval outside a non-empty whitelist; browse tools need Blood Browser installed.';
   toolsSection.append(toolsHint);
 
   const avatarSection = addSettingsSection('Avatar interaction');

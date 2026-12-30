@@ -537,6 +537,7 @@ export class AgentCore {
     attachments = [],
     ambient = null,
     steer = null,
+    approve = null,
   }) {
     const cleanText = String(text ?? '').trim();
     if (appendUser && !cleanText && !(Array.isArray(attachments) && attachments.length))
@@ -591,6 +592,7 @@ export class AgentCore {
       captureScreen: this.captureScreen,
       skills: this.skills,
       signal,
+      approve: typeof approve === 'function' ? approve : undefined,
     };
 
     let finalText = '';
