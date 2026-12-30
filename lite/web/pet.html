@@ -20,11 +20,20 @@
       <div class="pet-glow" aria-hidden="true"></div>
       <div id="pet-thinking" class="pet-thinking" hidden><i></i><i></i><i></i></div>
       <div id="pet-speech" class="pet-speech" hidden></div>
-      <img id="pet" class="pet-sprite" src="character/capri.webp" alt="Capri" draggable="false" />
+      <div class="pet-stage">
+        <img
+          id="pet-glow-sprite"
+          class="pet-glow-sprite"
+          src="character/capri.webp"
+          alt=""
+          aria-hidden="true"
+          draggable="false"
+        />
+        <img id="pet" class="pet-sprite" src="character/capri.webp" alt="Capri" draggable="false" />
+      </div>
       <button id="chat-btn" class="pet-chat-btn" type="button" title="Open chat">💬</button>
     </div>
     <div class="pet-crt" aria-hidden="true"></div>
-    <div class="pet-vignette" aria-hidden="true"></div>
     <div id="pet-menu" class="pet-menu" hidden>
       <button type="button" data-action="chat">Open chat</button>
       <button type="button" data-action="pin">Always on top <span id="pin-mark">✓</span></button>

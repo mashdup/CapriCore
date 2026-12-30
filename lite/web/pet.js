@@ -27,6 +27,7 @@ const TAP_MOODS = ['happy', 'playful', 'curious', 'surprised', 'laughing', 'shy'
 
 const wrap = document.getElementById('pet-wrap');
 const sprite = document.getElementById('pet');
+const glowSprite = document.getElementById('pet-glow-sprite');
 const chatButton = document.getElementById('chat-btn');
 const thinkingEl = document.getElementById('pet-thinking');
 const speechEl = document.getElementById('pet-speech');
@@ -39,6 +40,102 @@ function invoke(command, args) {
   } catch {
     return Promise.resolve();
   }
+}
+
+// ---- sprite-matched glow palette ----
+const glowPaletteCache = new Map();
+
+function rgbToHue(r, g, b) {
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const delta = max - min;
+  if (!delta) return 0;
+  let hue;
+  if (max === r) hue = ((g - b) / delta) % 6;
+  else if (max === g) hue = (b - r) / delta + 2;
+  else hue = (r - g) / delta + 4;
+  return (hue * 60 + 360) % 360;
+}
+
+function computeGlowPalette(image, key) {
+  if (glowPaletteCache.has(key)) return glowPaletteCache.get(key);
+  try {
+    const size = 72;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    context.drawImage(image, 0, 0, size, size);
+    const pixels = context.getImageData(0, 0, size, size).data;
+    let rSum = 0;
+    let gSum = 0;
+    let bSum = 0;
+    let total = 0;
+    const hueBuckets = new Map();
+    for (let index = 0; index < pixels.length; index += 4) {
+      const alpha = pixels[index + 3];
+      if (alpha < 96) continue;
+      const r = pixels[index];
+      const g = pixels[index + 1];
+      const b = pixels[index + 2];
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+      const saturation = max ? (max - min) / max : 0;
+      const value = max / 255;
+      const weight = (0.25 + saturation * 1.8) * (0.35 + value) * (alpha / 255);
+      rSum += r * weight;
+      gSum += g * weight;
+      bSum += b * weight;
+      total += weight;
+      if (saturation < 0.3 || value < 0.22) continue;
+      const bucket = Math.floor(rgbToHue(r, g, b) / 30) * 30;
+      const entry = hueBuckets.get(bucket) ?? { r: 0, g: 0, b: 0, weight: 0 };
+      entry.r += r * weight;
+      entry.g += g * weight;
+      entry.b += b * weight;
+      entry.weight += weight;
+      hueBuckets.set(bucket, entry);
+    }
+    const average = total
+      ? [Math.round(rSum / total), Math.round(gSum / total), Math.round(bSum / total)]
+      : [249, 5, 53];
+    const ranked = [...hueBuckets.entries()].sort((a, b) => b[1].weight - a[1].weight);
+    const toRgb = (entry) => [
+      Math.round(entry.r / entry.weight),
+      Math.round(entry.g / entry.weight),
+      Math.round(entry.b / entry.weight),
+    ];
+    const primary = ranked[0] ? toRgb(ranked[0][1]) : average;
+    let secondary = null;
+    if (ranked[0]) {
+      for (const [bucket, entry] of ranked.slice(1)) {
+        const diff = Math.abs(bucket - ranked[0][0]);
+        if (Math.min(diff, 360 - diff) >= 60) {
+          secondary = toRgb(entry);
+          break;
+        }
+      }
+    }
+    if (!secondary) secondary = [77, 171, 150];
+    const palette = { primary, secondary };
+    glowPaletteCache.set(key, palette);
+    return palette;
+  } catch {
+    return null;
+  }
+}
+
+function applyGlowPalette(file) {
+  if (!sprite.complete || !sprite.naturalWidth) return;
+  const palette = computeGlowPalette(sprite, file);
+  if (!palette) return;
+  wrap.style.setProperty('--glow-primary', palette.primary.join(' '));
+  wrap.style.setProperty('--glow-secondary', palette.secondary.join(' '));
+}
+
+function syncGlowSprite(file) {
+  if (glowSprite) glowSprite.src = file;
+  applyGlowPalette(file);
 }
 
 function preload() {
@@ -133,6 +230,7 @@ function render() {
   if (file !== current) {
     current = file;
     sprite.src = file;
+    syncGlowSprite(file);
   }
   wrap.dataset.mood = mood;
 }
@@ -544,6 +642,8 @@ wrap.addEventListener('contextmenu', (event) => {
   showMenu(event.clientX, event.clientY);
 });
 
+sprite.addEventListener('load', () => applyGlowPalette(current));
+syncGlowSprite(current);
 preload();
 applyEffectsClass();
 scheduleGlitches();

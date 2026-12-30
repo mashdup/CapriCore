@@ -48,7 +48,10 @@ The Tauri shell serves the UI itself and talks to the core API on `127.0.0.1`:
   Drag to move, click for a reaction, double-click (or the 💬 button) to open the chat.
   Idle poses and sleep/wake run here. It also mirrors the conversation: the chat window
   pushes mood/speaking to `PUT /api/character/state` and the pet polls it, so she reacts
-  with the matching expression and bounces while speaking.
+  with the matching expression and bounces while speaking. Her sprite sits on a coloured
+  glow that matches the current sprite's palette (sampled in a tiny canvas for the radial
+  aura plus a blurred silhouette copy of the sprite), with no dark edge vignette or box
+  shadow on the character window.
 - **Tray icon** — Open chat / Show-hide character / Quit.
 - **Pet context menu** (right-click) — Open chat, toggle Always on top, Hide character, Quit.
 - **Settings → Window → Always on top** — same pin setting for the character window, reflected
