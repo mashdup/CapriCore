@@ -456,6 +456,31 @@ export function createApp({
       if (req.method === 'POST' && pathname === '/api/initiative/preview') {
         return sendJson(res, 200, await initiative.preview());
       }
+      // "Respond" adopts an ephemeral initiative comment into the conversation history.
+      if (req.method === 'POST' && pathname === '/api/initiative/respond') {
+        const body = await readJson(req);
+        const announcement = initiative.find(body.seq);
+        if (!announcement)
+          return sendJson(res, 404, { error: 'That comment is no longer available.' });
+        if (announcement.adopted && announcement.messageId) {
+          return sendJson(res, 200, {
+            messageId: announcement.messageId,
+            createdAt: announcement.adoptedAt ?? announcement.createdAt,
+            already: true,
+          });
+        }
+        const target = String(announcement.sessionId || 'default');
+        store.ensureSession({
+          id: target,
+          title: config.character?.name ?? 'Capri',
+          character: config.character?.id ?? 'capri',
+        });
+        const message = store.addMessage(target, 'assistant', announcement.text);
+        announcement.adopted = true;
+        announcement.messageId = message.id;
+        announcement.adoptedAt = message.created_at;
+        return sendJson(res, 200, { messageId: message.id, createdAt: message.created_at });
+      }
       if (req.method === 'GET' && pathname === '/api/character') {
         return sendJson(res, 200, agent.characterInfo());
       }
@@ -530,6 +555,7 @@ export function createApp({
         const latestComment = initiative.latest();
         const ambient =
           latestComment &&
+          !latestComment.adopted &&
           latestComment.sessionId === sessionId &&
           Date.now() - Number(latestComment.createdAt ?? 0) < 10 * 60_000
             ? `You recently started a conversation on your own (${

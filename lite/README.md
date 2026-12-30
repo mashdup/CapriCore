@@ -197,8 +197,10 @@ here` are also answered locally and drive pose/movement commands; the pet window
   appear only in the open chat window (distinct dashed “unsolicited” bubble, with TTS when
   enabled) and on the pet window (speech bubble + mood). The latest comment is provided to the
   model as short-lived (10 min) system-prompt context so follow-up replies stay coherent
-  without polluting history. `POST /api/initiative/preview` (“Test comment now”) generates an
-  example without delivering or counting toward the limit.
+  without polluting history. Each comment bubble has a **Respond** button: clicking it adopts
+  the comment into session history as an assistant message (so Capri knows she said it and
+  can continue from it) and focuses the input. `POST /api/initiative/preview` (“Test comment
+  now”) generates an example without delivering or counting toward the limit.
   Optional roaming (`initiative.roam`, `initiative.roamIntervalSeconds` 30–1800s) moves the
   character window around the current monitor while idle/interaction pauses (the pet pauses
   while speaking/thinking/being dragged/menu open).
@@ -291,6 +293,7 @@ The core listens on `127.0.0.1` only and is locked down:
 | `POST`                 | `/api/avatar/tap`                  | `{ part }` — register a character tap → reaction (`level`, `line`, `mood`, `broken`)                |
 | `GET`/`POST`           | `/api/initiative/status`           | Initiative state (`reason`, quiet, budget, `lastComment`, `seq`)                                    |
 | `GET`                  | `/api/initiative/announcement`     | `?since=seq` — new proactive comment for the open chat window                                       |
+| `POST`                 | `/api/initiative/respond`          | `{ seq }` — adopt an ephemeral comment into session history (“Respond”)                             |
 | `POST`                 | `/api/initiative/preview`          | Generate a test comment without delivering it                                                       |
 | `GET`/`POST`           | `/api/vault/notes`                 | List / add private notes (unlocked only; `423` when locked)                                         |
 | `DELETE`               | `/api/vault/notes/:id`             | Remove a private note                                                                               |

@@ -130,6 +130,7 @@ export class InitiativeService {
     this.lastTexts = [];
     this.lastComment = null;
     this.announcement = null;
+    this.announcements = [];
     this.seq = 0;
     this.lastReason = 'waiting';
     this.lastError = null;
@@ -162,6 +163,13 @@ export class InitiativeService {
 
   latest() {
     return this.announcement;
+  }
+
+  /** Finds a recent delivered comment by its sequence number. */
+  find(seq) {
+    const value = Number(seq);
+    if (!Number.isFinite(value)) return null;
+    return this.announcements.find((item) => item.seq === value) ?? null;
   }
 
   activity() {
@@ -228,6 +236,7 @@ export class InitiativeService {
       sessionId: this.activeSession(),
     };
     this.announcement = announcement;
+    this.announcements = [...this.announcements, announcement].slice(-8);
     this.lastComment = announcement;
     this.lastSpoken = now;
     this.recent.push(now);

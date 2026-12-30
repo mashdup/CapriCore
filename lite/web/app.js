@@ -1174,12 +1174,46 @@ async function pollInitiative() {
     tag.className = 'initiative-tag';
     tag.textContent = note.category === 'screen' ? 'unsolicited · screen' : 'unsolicited thought';
     bubble.prepend(tag);
-    decorateBubble(bubble, {
-      role: 'assistant',
-      messageId: null,
-      text: note.text,
-      time: note.createdAt,
-      isLast: false,
+    const metaEl = document.createElement('div');
+    metaEl.className = 'meta';
+    const stamp = document.createElement('span');
+    stamp.textContent = formatTime(note.createdAt);
+    const respondButton = document.createElement('button');
+    respondButton.type = 'button';
+    respondButton.className = 'ghost';
+    respondButton.textContent = 'Respond';
+    respondButton.title = 'Keep this comment in the conversation and reply to it';
+    metaEl.append(stamp, respondButton);
+    bubble.append(metaEl);
+    respondButton.addEventListener('click', async () => {
+      respondButton.disabled = true;
+      try {
+        const response = await api('/api/initiative/respond', {
+          method: 'POST',
+          body: JSON.stringify({ seq: note.seq, sessionId: note.sessionId }),
+        });
+        const data = await response.json();
+        bubble.classList.remove('initiative');
+        tag.remove();
+        metaEl.remove();
+        bubble.dataset.messageId = String(data.messageId);
+        decorateBubble(bubble, {
+          role: 'assistant',
+          messageId: data.messageId,
+          text: note.text,
+          time: data.createdAt ?? note.createdAt,
+          isLast: false,
+        });
+        els.input.placeholder = 'Reply to Capri…';
+        els.input.focus();
+        setTimeout(() => {
+          if (els.input.placeholder === 'Reply to Capri…') els.input.placeholder = 'Message Capri…';
+        }, 15000);
+      } catch (error) {
+        respondButton.disabled = false;
+        respondButton.textContent = 'Retry';
+        respondButton.title = String(error.message ?? error);
+      }
     });
     if (note.mood) setMood(note.mood);
     if (state.ttsOn && note.text) speak(note.text);
@@ -2085,7 +2119,7 @@ function renderSettings() {
   const initiativeNote = document.createElement('p');
   initiativeNote.className = 'hint';
   initiativeNote.textContent =
-    'Comments are ephemeral: shown on the pet and in the open chat window, never saved to conversation history or memory. The latest comment stays available as context for follow-up replies for about 10 minutes.';
+    'Comments are ephemeral: shown on the pet and in the open chat window, never saved to conversation history or memory. Press Respond on a comment to keep it in the conversation and reply; otherwise the latest comment stays available as context for about 10 minutes.';
   initiativeSection.append(initiativeNote);
   const initiativeTestRow = document.createElement('div');
   initiativeTestRow.className = 'vault-lock-row';

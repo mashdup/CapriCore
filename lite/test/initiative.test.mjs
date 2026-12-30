@@ -273,3 +273,188 @@ test('initiative reload schedules first comment when enabled later', async () =>
   const status = await service.tick();
   assert.equal(status.reason, 'recent_activity');
 });
+
+// ---- HTTP: Respond adopts an ephemeral comment ----
+
+function sse(packets) {
+  const encoder = new TextEncoder();
+  const body = new ReadableStream({
+    start(controller) {
+      for (const packet of packets)
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(packet)}\n\n`));
+      controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+      controller.close();
+    },
+  });
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
+test('respond adopts a comment into conversation history and clears ephemeral context', async () => {
+  const http = await import('node:http');
+  const net = await import('node:net');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { Store } = await import('../src/store/db.mjs');
+  const { AgentCore } = await import('../src/agent/core.mjs');
+  const { createApp } = await import('../src/server/http.mjs');
+
+  const port = await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port: free } = server.address();
+      server.close(() => resolve(free));
+    });
+  });
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'capri-lite-respond-'));
+  const store = new Store(dataDir);
+  store.ensureSession({ id: 'default', title: 'Capri', character: 'capri' });
+  const config = {
+    server: { host: '127.0.0.1', port },
+    llm: {
+      baseUrl: 'http://127.0.0.1:1/v1',
+      model: 'mock',
+      apiKey: '',
+      maxTokens: 256,
+      timeoutMs: 5000,
+    },
+    stt: { baseUrl: 'http://127.0.0.1:1/v1', model: '', language: '' },
+    tts: { baseUrl: 'http://127.0.0.1:1/v1', voice: 'capri', format: 'wav' },
+    character: { id: 'capri', name: 'Capri' },
+    tools: { enabled: [], maxIterations: 2 },
+    avatar: { interaction: true, tapGapSeconds: 10 },
+    initiative: {
+      enabled: true,
+      hourlyLimit: 10,
+      minIdleSeconds: 15,
+      spontaneous: true,
+      screenComments: false,
+      quietHoursEnabled: false,
+      quietStart: 23,
+      quietEnd: 9,
+      roam: false,
+      roamIntervalSeconds: 120,
+    },
+    dataDir,
+    personalityFile: path.join(dataDir, 'PERSONALITY.md'),
+  };
+  let seenSystem = '';
+  let seenMessages = [];
+  const agent = new AgentCore({
+    config,
+    store,
+    personality: 'You are Capri.',
+    fetchImpl: async (_url, options) => {
+      const body = JSON.parse(options.body);
+      seenSystem = body.messages.find((m) => m.role === 'system')?.content ?? '';
+      seenMessages = body.messages;
+      return sse([
+        { choices: [{ delta: { content: 'Just watching your terminal.' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    },
+  });
+  let clockValue = 20_000_000;
+  const initiative = new InitiativeService({
+    config,
+    store,
+    agent,
+    activeSession: () => 'default',
+    deliver: () => null,
+    generate: async () => ({
+      speak: true,
+      text: 'Terminal weather looks busy.',
+      mood: 'playful',
+      category: 'spontaneous',
+    }),
+    now: () => clockValue,
+    random: () => 0,
+    hour: () => 12,
+    firstDelayMs: 0,
+    tickIntervalMs: 0,
+  });
+  const TOKEN = 'respond-test-token-0123456789';
+  const server = createApp({ config, store, agent, token: TOKEN, initiative });
+  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+  const request = (requestPath, options = {}) =>
+    new Promise((resolve, reject) => {
+      const body = options.body ? JSON.stringify(options.body) : undefined;
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          path: requestPath,
+          method: options.method ?? 'GET',
+          headers: {
+            'x-capri-token': TOKEN,
+            'content-type': 'application/json',
+            ...(options.headers ?? {}),
+          },
+        },
+        (res) => {
+          let data = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => (data += chunk));
+          res.on('end', () => resolve({ status: res.statusCode, body: data }));
+        },
+      );
+      req.on('error', reject);
+      if (body) req.write(body);
+      req.end();
+    });
+
+  try {
+    // Deliver a comment (no message stored yet).
+    clockValue += 20_000;
+    await initiative.tick();
+    assert.equal(initiative.seq, 1);
+    assert.equal(store.messages('default').length, 0);
+    assert.equal(initiative.find(1)?.adopted, undefined);
+
+    // Unknown sequence is rejected.
+    const missing = await request('/api/initiative/respond', { method: 'POST', body: { seq: 99 } });
+    assert.equal(missing.status, 404);
+
+    // Respond adopts the comment into history as an assistant message.
+    const adopted = await request('/api/initiative/respond', {
+      method: 'POST',
+      body: { seq: 1, sessionId: 'default' },
+    });
+    assert.equal(adopted.status, 200);
+    const adoptedData = JSON.parse(adopted.body);
+    assert.ok(adoptedData.messageId > 0);
+    const stored = store.messages('default');
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].role, 'assistant');
+    assert.equal(stored[0].content, 'Terminal weather looks busy.');
+    assert.equal(stored[0].id, adoptedData.messageId);
+    assert.equal(initiative.find(1).adopted, true);
+    assert.equal(initiative.find(1).messageId, adoptedData.messageId);
+
+    // Adopting again is idempotent.
+    const again = await request('/api/initiative/respond', { method: 'POST', body: { seq: 1 } });
+    assert.equal(again.status, 200);
+    assert.equal(JSON.parse(again.body).messageId, adoptedData.messageId);
+    assert.equal(JSON.parse(again.body).already, true);
+    assert.equal(store.messages('default').length, 1);
+
+    // The next chat sees the adopted comment as history and gets no ephemeral ambient note.
+    const chat = await request('/api/chat', {
+      method: 'POST',
+      body: { sessionId: 'default', text: 'what did you mean?', stream: false },
+    });
+    assert.equal(chat.status, 200);
+    assert.equal(JSON.parse(chat.body).text, 'Just watching your terminal.');
+    assert.ok(!seenSystem.includes('RECENT UNSOLICITED COMMENT'));
+    const historyAssistant = seenMessages.find(
+      (m) => m.role === 'assistant' && m.content === 'Terminal weather looks busy.',
+    );
+    assert.ok(historyAssistant, 'adopted comment should be sent as conversation history');
+    assert.equal(store.messages('default').length, 3); // comment + user + reply
+  } finally {
+    server.close();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
