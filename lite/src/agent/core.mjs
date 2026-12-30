@@ -181,7 +181,7 @@ export class AgentCore {
     return value.value ?? defaultPersonality(this.factoryFile);
   }
 
-  async systemPrompt(text, sessionId) {
+  async systemPrompt(text, sessionId, ambient = null) {
     const personality =
       this.personalityOverride ??
       readPersonality({ dataDir: this.config.dataDir, factoryFile: this.factoryFile });
@@ -196,6 +196,7 @@ export class AgentCore {
       facts,
       toolNames: this.availableToolNames(),
       summary,
+      ambient,
     });
   }
 
@@ -321,6 +322,7 @@ export class AgentCore {
     signal,
     appendUser = true,
     attachments = [],
+    ambient = null,
   }) {
     const cleanText = String(text ?? '').trim();
     if (appendUser && !cleanText && !(Array.isArray(attachments) && attachments.length))
@@ -350,7 +352,7 @@ export class AgentCore {
     }
 
     const { history } = await this.buildHistory(sessionId);
-    const system = await this.systemPrompt(promptText, sessionId);
+    const system = await this.systemPrompt(promptText, sessionId, ambient);
     const messages = [{ role: 'system', content: system }, ...history];
     const tools = openAiTools(this.availableToolNames(), this.config);
     const ctx = {

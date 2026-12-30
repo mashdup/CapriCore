@@ -192,10 +192,13 @@ here` are also answered locally and drive pose/movement commands; the pet window
   `initiative.screenComments` is on it attaches one flicker-free screen capture (vision
   model; falls back to spontaneous context, or silence for routine/sensitive scenes), else
   it uses recent conversation context (`initiative.spontaneous`). Replies are one short
-  sentence (JSON `{speak,text,mood}`, silence allowed, duplicate/repeat avoidance); delivered
-  comments are stored in the active session as an assistant message, shown in chat (with TTS
-  when enabled), and on the pet window (speech bubble + mood). `POST /api/initiative/preview`
-  (“Test comment now”) generates an example without delivering or counting toward the limit.
+  sentence (JSON `{speak,text,mood}`, silence allowed, duplicate/repeat avoidance). Delivered
+  comments are **ephemeral**: never stored in session history, memory or model context — they
+  appear only in the open chat window (distinct dashed “unsolicited” bubble, with TTS when
+  enabled) and on the pet window (speech bubble + mood). The latest comment is provided to the
+  model as short-lived (10 min) system-prompt context so follow-up replies stay coherent
+  without polluting history. `POST /api/initiative/preview` (“Test comment now”) generates an
+  example without delivering or counting toward the limit.
   Optional roaming (`initiative.roam`, `initiative.roamIntervalSeconds` 30–1800s) moves the
   character window around the current monitor while idle/interaction pauses (the pet pauses
   while speaking/thinking/being dragged/menu open).

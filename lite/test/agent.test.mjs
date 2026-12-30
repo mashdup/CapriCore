@@ -571,3 +571,42 @@ test('does not nudge when a tool was already called in the turn', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('runTurn passes ambient context to the system prompt without storing it', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-ambient-'));
+  const store = new Store(dir);
+  try {
+    let seenSystem = '';
+    const fetchImpl = async (_url, options) => {
+      const body = JSON.parse(options.body);
+      seenSystem = body.messages.find((m) => m.role === 'system')?.content ?? '';
+      return sseResponse([
+        { choices: [{ delta: { content: 'Yeah, that was me.' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    };
+    const agent = new AgentCore({
+      config: testConfig({ tools: { enabled: [], maxIterations: 2 } }),
+      store,
+      fetchImpl,
+      personality: 'You are Capri.',
+    });
+    const result = await agent.runTurn({
+      sessionId: 'default',
+      text: 'what did you mean?',
+      ambient: 'You recently said: “Terminal weather today.”',
+    });
+    assert.match(seenSystem, /RECENT UNSOLICITED COMMENT:\nYou recently said/);
+    assert.equal(result.text, 'Yeah, that was me.');
+    // Only the owner's message and the reply are stored; the ambient note is not.
+    const messages = store.messages('default');
+    assert.equal(
+      messages.some((m) => m.content.includes('RECENT UNSOLICITED')),
+      false,
+    );
+    assert.equal(messages.length, 2);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

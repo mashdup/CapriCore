@@ -248,11 +248,11 @@ export function createApp({
       config,
       store,
       agent,
-      deliver: ({ text, mood }) => {
-        const message = store.addMessage(activeSessionId, 'assistant', text);
+      // Initiative comments are ephemeral: they are never stored in session history or memory.
+      deliver: ({ mood }) => {
         characterState.mood = mood || null;
         characterState.updatedAt = Date.now();
-        return message;
+        return null;
       },
       activeSession: () => activeSessionId,
       isBusy: () =>
@@ -525,6 +525,20 @@ export function createApp({
           }
         }
 
+        // A very recent unsolicited comment is offered as ephemeral context only
+        // (never saved to history) so replies to it stay coherent.
+        const latestComment = initiative.latest();
+        const ambient =
+          latestComment &&
+          latestComment.sessionId === sessionId &&
+          Date.now() - Number(latestComment.createdAt ?? 0) < 10 * 60_000
+            ? `You recently started a conversation on your own (${
+                latestComment.category === 'screen'
+                  ? 'commenting on the owner’s screen'
+                  : 'a spontaneous thought'
+              }): “${latestComment.text}”. It is not part of the saved conversation history; the owner may be replying to it. Continue naturally if relevant, and never claim to have seen the screen unless that comment was based on it.`
+            : null;
+
         if (body.stream === false) {
           const events = [];
           activeChats += 1;
@@ -535,6 +549,7 @@ export function createApp({
               emit: (e) => events.push(e),
               appendUser: !regenerate,
               attachments,
+              ambient,
             });
             return sendJson(res, 200, {
               text: result.text,
@@ -565,6 +580,7 @@ export function createApp({
             signal: controller.signal,
             appendUser: !regenerate,
             attachments,
+            ambient,
           });
           res.write('data: [DONE]\n\n');
         } catch (error) {

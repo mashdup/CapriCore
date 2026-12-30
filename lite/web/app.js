@@ -289,7 +289,7 @@ function decorateBubble(bubble, { role, messageId, text, time, isLast }) {
 
 /** Moves the Regenerate action onto the latest assistant reply only. */
 function updateLastAssistantActions() {
-  const bubbles = [...els.transcript.querySelectorAll('.msg.assistant')];
+  const bubbles = [...els.transcript.querySelectorAll('.msg.assistant:not(.initiative)')];
   const last = bubbles.at(-1);
   for (const bubble of bubbles) {
     if (bubble === last) continue;
@@ -422,7 +422,7 @@ async function deleteMessage(messageId, truncate) {
 
 async function regenerateReply() {
   if (state.busy) return;
-  const assistants = [...els.transcript.querySelectorAll('.msg.assistant')];
+  const assistants = [...els.transcript.querySelectorAll('.msg.assistant:not(.initiative)')];
   assistants.at(-1)?.remove();
   await runChat({ text: '', regenerate: true });
 }
@@ -1168,18 +1168,19 @@ async function pollInitiative() {
     const note = data.announcement;
     if (!note || note.sessionId !== state.sessionId || state.busy) return;
     clearWelcome();
-    const bubble = addBubble('assistant', note.text, {
-      time: note.createdAt,
-      messageId: note.messageId,
-    });
+    const bubble = addBubble('assistant', note.text, { time: note.createdAt });
+    bubble.classList.add('initiative');
+    const tag = document.createElement('div');
+    tag.className = 'initiative-tag';
+    tag.textContent = note.category === 'screen' ? 'unsolicited · screen' : 'unsolicited thought';
+    bubble.prepend(tag);
     decorateBubble(bubble, {
       role: 'assistant',
-      messageId: note.messageId,
+      messageId: null,
       text: note.text,
       time: note.createdAt,
-      isLast: true,
+      isLast: false,
     });
-    updateLastAssistantActions();
     if (note.mood) setMood(note.mood);
     if (state.ttsOn && note.text) speak(note.text);
     keepAtBottom();
@@ -2081,6 +2082,11 @@ function renderSettings() {
     'initiative.roamIntervalSeconds',
     c.initiative?.roamIntervalSeconds ?? 120,
   );
+  const initiativeNote = document.createElement('p');
+  initiativeNote.className = 'hint';
+  initiativeNote.textContent =
+    'Comments are ephemeral: shown on the pet and in the open chat window, never saved to conversation history or memory. The latest comment stays available as context for follow-up replies for about 10 minutes.';
+  initiativeSection.append(initiativeNote);
   const initiativeTestRow = document.createElement('div');
   initiativeTestRow.className = 'vault-lock-row';
   const initiativeTest = document.createElement('button');

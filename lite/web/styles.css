@@ -1577,3 +1577,22 @@ html.fx-off body::after {
   gap: 10px;
   flex-wrap: wrap;
 }
+
+/* ---------------- initiative (ephemeral proactive comment) ---------------- */
+.msg.initiative {
+  border: 1px dashed rgba(255, 84, 154, 0.55);
+  background: rgba(255, 84, 154, 0.25);
+}
+.msg.initiative::before {
+  background:
+    linear-gradient(to right, var(--pink) 0 2px, transparent 2px),
+    linear-gradient(115deg, rgba(25, 18, 30, 0.96), rgba(10, 16, 22, 0.97));
+}
+.initiative-tag {
+  margin-bottom: 4px;
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--pink);
+  opacity: 0.9;
+}

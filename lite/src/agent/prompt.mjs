@@ -10,6 +10,7 @@ export function buildSystemPrompt({
   facts = [],
   toolNames = [],
   summary = null,
+  ambient = null,
 }) {
   const header =
     characterName === 'Capri' ? PERSONALITY_PROMPT_HEADER : 'ACTIVE CHARACTER (PERSONALITY.md):';
@@ -33,6 +34,10 @@ export function buildSystemPrompt({
 
   if (summary) {
     sections.push(`CONVERSATION SUMMARY SO FAR:\n${summary}`);
+  }
+
+  if (ambient) {
+    sections.push(`RECENT UNSOLICITED COMMENT:\n${ambient}`);
   }
 
   if (toolNames.length) {

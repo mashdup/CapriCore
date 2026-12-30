@@ -142,3 +142,13 @@ test('AgentCore exposes and updates character personality and style', async () =
     }
   });
 });
+
+test('system prompt includes a recent unsolicited comment only when provided', () => {
+  const without = buildSystemPrompt({ personality: 'You are Capri.' });
+  assert.ok(!without.includes('RECENT UNSOLICITED COMMENT'));
+  const withAmbient = buildSystemPrompt({
+    personality: 'You are Capri.',
+    ambient: 'You said: "Terminal weather today."',
+  });
+  assert.match(withAmbient, /RECENT UNSOLICITED COMMENT:\nYou said: "Terminal weather today\."/);
+});
