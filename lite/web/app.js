@@ -314,6 +314,48 @@ function updateLastAssistantActions() {
   else meta.append(button);
 }
 
+function attachmentIcon(attachment) {
+  const name = String(attachment?.name ?? '').toLowerCase();
+  const format = String(attachment?.format ?? '').toLowerCase();
+  const mime = String(attachment?.sourceMime ?? attachment?.mime ?? '').toLowerCase();
+  if (format === 'pdf' || /\.pdf$/.test(name) || mime === 'application/pdf') return '📕';
+  if (
+    ['docx', 'doc', 'odt', 'rtf'].includes(format) ||
+    /\.(?:docx?|odt|rtf)$/.test(name) ||
+    mime.includes('word') ||
+    mime.includes('rtf')
+  ) {
+    return '📘';
+  }
+  if (
+    ['xlsx', 'xls', 'ods', 'csv'].includes(format) ||
+    /\.(?:xlsx?|ods|csv|tsv)$/.test(name) ||
+    mime.includes('spreadsheet') ||
+    mime.includes('excel')
+  ) {
+    return '📊';
+  }
+  if (
+    ['pptx', 'ppt', 'odp'].includes(format) ||
+    /\.(?:pptx?|odp)$/.test(name) ||
+    mime.includes('presentation')
+  ) {
+    return '📙';
+  }
+  if (format === 'epub' || /\.epub$/.test(name)) return '📚';
+  if (['html', 'htm', 'xhtml'].includes(format) || /\.x?html?$/.test(name)) return '🌐';
+  return '📄';
+}
+
+function attachmentTitle(attachment) {
+  const chars = Number(attachment?.chars);
+  const parts = [attachment?.name ?? 'file'];
+  if (attachment?.format) parts.push(String(attachment.format).toUpperCase());
+  if (Number.isFinite(chars) && chars > 0) parts.push(`${chars.toLocaleString()} chars`);
+  if (attachment?.truncated) parts.push('truncated');
+  return parts.join(' · ');
+}
+
 function addBubble(role, text = '', { time, messageId, attachments } = {}) {
   const bubble = document.createElement('div');
   bubble.className = `msg ${role}`;
@@ -332,7 +374,8 @@ function addBubble(role, text = '', { time, messageId, attachments } = {}) {
       } else {
         const chip = document.createElement('span');
         chip.className = 'att-file';
-        chip.textContent = `📄 ${attachment.name ?? 'file'}`;
+        chip.textContent = `${attachmentIcon(attachment)} ${attachment.name ?? 'file'}`;
+        chip.title = attachmentTitle(attachment);
         box.append(chip);
       }
     }
@@ -668,9 +711,6 @@ function editUserMessage(bubble, messageId, original) {
 // ---- attachments ----
 const MAX_ATTACHMENTS = 4;
 const MAX_IMAGE_DIM = 1024;
-const MAX_TEXT_CHARS = 20000;
-const TEXT_EXTENSIONS =
-  /\.(txt|md|markdown|json|csv|log|xml|yaml|yml|js|mjs|ts|css|html|py|sh|ini|toml)$/i;
 
 function renderAttachmentTray() {
   const list = state.pendingAttachments;
@@ -679,6 +719,7 @@ function renderAttachmentTray() {
   list.forEach((attachment, index) => {
     const chip = document.createElement('div');
     chip.className = 'attachment-chip';
+    chip.title = attachmentTitle(attachment);
     if (attachment.kind === 'image') {
       const img = document.createElement('img');
       img.src = attachment.dataUrl;
@@ -686,7 +727,7 @@ function renderAttachmentTray() {
       chip.append(img);
     } else {
       const icon = document.createElement('span');
-      icon.textContent = '📄';
+      icon.textContent = attachmentIcon(attachment);
       chip.append(icon);
     }
     const name = document.createElement('span');
@@ -734,13 +775,15 @@ async function downscaleImage(file) {
 }
 
 async function addFiles(fileList) {
-  for (const file of [...fileList]) {
+  for (const rawFile of [...fileList]) {
     if (state.pendingAttachments.length >= MAX_ATTACHMENTS) {
       addBubble('error', `Up to ${MAX_ATTACHMENTS} attachments per message.`);
       break;
     }
     try {
-      if (file.type.startsWith('image/')) {
+      const isImage = String(rawFile.type ?? '').startsWith('image/');
+      const file = ensureFileName(rawFile, isImage);
+      if (isImage) {
         const { dataUrl, mime } = await downscaleImage(file);
         state.pendingAttachments.push({
           name: file.name.slice(0, 120),
@@ -748,22 +791,58 @@ async function addFiles(fileList) {
           mime,
           dataUrl,
         });
-      } else if (file.type.startsWith('text/') || TEXT_EXTENSIONS.test(file.name)) {
-        const text = (await file.text()).slice(0, MAX_TEXT_CHARS);
+      } else {
+        const response = await api(
+          `/api/attachments/extract?name=${encodeURIComponent(file.name)}&mime=${encodeURIComponent(file.type || '')}`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/octet-stream' },
+            body: await file.arrayBuffer(),
+          },
+        );
+        const extracted = await response.json();
         state.pendingAttachments.push({
           name: file.name.slice(0, 120),
           kind: 'text',
           mime: 'text/plain',
-          text,
+          sourceMime: extracted.sourceMime,
+          format: extracted.format,
+          chars: extracted.chars,
+          truncated: Boolean(extracted.truncated),
+          text: extracted.text,
         });
-      } else {
-        addBubble('error', `Unsupported file type: ${file.name}`);
       }
     } catch (error) {
       addBubble('error', String(error.message ?? error));
     }
   }
   renderAttachmentTray();
+}
+
+function ensureFileName(rawFile, isImage) {
+  if (rawFile.name) return rawFile;
+  const type = String(rawFile.type || (isImage ? 'image/png' : 'application/octet-stream'));
+  const ext =
+    (type.split('/')[1] || 'bin')
+      .split(';')[0]
+      .replace('jpeg', 'jpg')
+      .replace(/[^a-z0-9.+-]/gi, '') || 'bin';
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const prefix = isImage ? 'pasted-image' : 'pasted-file';
+  return new File([rawFile], `${prefix}-${stamp}.${ext}`, { type });
+}
+
+function clipboardFiles(event) {
+  const data = event.clipboardData;
+  if (!data) return [];
+  const files = [];
+  for (const item of data.items ?? []) {
+    if (item.kind !== 'file') continue;
+    const file = item.getAsFile();
+    if (file) files.push(file);
+  }
+  if (!files.length && data.files?.length) files.push(...data.files);
+  return files;
 }
 
 async function sendMessage(text) {
@@ -2796,6 +2875,40 @@ async function init() {
   els.fileInput.addEventListener('change', async () => {
     await addFiles(els.fileInput.files ?? []);
     els.fileInput.value = '';
+  });
+  document.addEventListener('paste', async (event) => {
+    if (els.vaultModal && !els.vaultModal.hidden) return;
+    const target = event.target;
+    const editable =
+      target instanceof HTMLElement && target.matches('input, textarea, [contenteditable="true"]');
+    if (editable && target !== els.input) return;
+    const files = clipboardFiles(event);
+    if (!files.length) return;
+    event.preventDefault();
+    await addFiles(files);
+  });
+  let dragDepth = 0;
+  const hasDraggedFiles = (event) => [...(event.dataTransfer?.types ?? [])].includes('Files');
+  window.addEventListener('dragenter', (event) => {
+    if (!hasDraggedFiles(event)) return;
+    dragDepth += 1;
+    document.body.classList.add('drag-over');
+  });
+  window.addEventListener('dragover', (event) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+  });
+  window.addEventListener('dragleave', (event) => {
+    if (!hasDraggedFiles(event)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) document.body.classList.remove('drag-over');
+  });
+  window.addEventListener('drop', async (event) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepth = 0;
+    document.body.classList.remove('drag-over');
+    await addFiles(event.dataTransfer?.files ?? []);
   });
 
   if (window.__TAURI__ && els.windowControls) {

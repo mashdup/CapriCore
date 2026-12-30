@@ -150,9 +150,21 @@ the active style is injected into every system prompt.
 - **Context** — `context.maxHistoryMessages`, `maxContextChars`, `keepRecentMessages` and
   `summarize` control history size. When exceeded, older turns are summarised into a
   stored per-session summary (`CONVERSATION SUMMARY SO FAR` in the prompt).
-- **Attachments / vision** — attach up to 4 images or text files per message (📎). Images
-  are downscaled client-side and sent as OpenAI `image_url` parts to the multimodal model;
-  text files are inlined. Attachments are stored with the message and reused on regenerate.
+- **Attachments / vision** — attach up to 4 images or documents per message (📎), **paste**
+  clipboard images/files straight into the composer, or **drag & drop** files onto the window.
+  Images are downscaled client-side and sent as OpenAI `image_url` parts to the multimodal
+  model. **Any document** is supported: the browser sends the raw file to
+  `POST /api/attachments/extract`, where `doc-extract.mjs` (zero external deps) extracts text:
+  - PDF (text streams, `TJ`/`Tj`/hex strings, Flate/ASCIIHex, `ToUnicode` CMaps; encrypted and
+    scanned/image-only PDFs get a clear error),
+  - DOCX (incl. tables/footnotes/metadata), XLSX (shared strings, sheet names, TSV rows),
+    PPTX (per-slide), ODT/ODS/ODP, EPUB, RTF, HTML (scripts/styles stripped),
+  - any UTF-8 / plain-text / code / JSON / CSV / markdown file (unknown extensions are text-sniffed),
+  - legacy/binary formats fall back to best-effort printable-string extraction.
+    Extracted text is capped at 60k chars (with a truncation marker), stored as a `text`
+    attachment (format/chars/truncated metadata kept), reused on regenerate, and shown with
+    format icons (📕 PDF, 📘 Word, 📊 Excel, 📙 PowerPoint, 📚 EPUB). Documents are labelled as
+    untrusted reference material in the prompt. Pasted images get automatic names.
 - **File access** (`files.allowedDirs` whitelist + `files.blockedDirs` blacklist) — `file_list`,
   `file_read`, `file_write` and `edit` are always available and classify every path against
   the lists (paths are canonicalised through realpath so symlinks/junctions can't escape):
@@ -323,6 +335,7 @@ The core listens on `127.0.0.1` only and is locked down:
 | `GET`                  | `/api/health`                      | Liveness + per-provider reachability                                                                |
 | `GET`                  | `/api/config`                      | Sanitized config (never includes keys)                                                              |
 | `PUT`                  | `/api/config`                      | Edit model / endpoints / voice; persists to `config/capri.lite.local.json`                          |
+| `POST`                 | `/api/attachments/extract`         | Raw document bytes (`?name=&mime=`) → `{ text, format, chars, truncated, sourceMime }`              |
 | `POST`                 | `/api/chat`                        | `{ sessionId, text, stream?, regenerate? }` → SSE events (`delta`, `tool`, `done`, `error`) or JSON |
 | `POST`                 | `/api/stt`                         | Raw audio body → `{ text }`                                                                         |
 | `POST`                 | `/api/tts`                         | `{ text, voice? }` → audio bytes                                                                    |
@@ -402,6 +415,7 @@ lite/
     store/db.mjs            SQLite sessions, messages, attachments, summaries, FTS5 memory
     memory.mjs              dedupe, embeddings, hybrid recall, auto-extract, summarize
     files-policy.mjs        whitelist/blacklist path policy + approval classification
+    doc-extract.mjs         zero-dep document text extractor (PDF, Office, ODF, EPUB, RTF, text)
     vault.mjs               encrypted private notes + private conversation (AES-256-GCM, scrypt)
     diff.mjs                line-based unified diff for edit/file_write
     skills.mjs              SKILL.md discovery + on-demand skill registry
@@ -435,7 +449,7 @@ lite/
   `python lite/tools/build-character-assets.py` (full-body Capri + 9 animated expressions)
   and `python lite/tools/build-pose-assets.py` (background-keyed poses: dance, pull-up, sleep).
 - UI niceties: welcome starters on an empty chat, typing indicator, **Stop** button while
-  a reply streams, **markdown rendering** in replies (headings, bold/italic, inline code,
+  a reply streams, **paste/drag-drop attachments**, **markdown rendering** in replies (headings, bold/italic, inline code,
   fenced code blocks, lists, blockquotes, rules, **GFM tables with column alignment and
   horizontal scroll**, and clickable links that open in the system browser under Tauri;
   all raw HTML is escaped), message timestamps,

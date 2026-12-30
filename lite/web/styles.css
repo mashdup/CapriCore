@@ -1799,3 +1799,22 @@ details.trace[open] > summary::before {
 .msg .text.markdown table code {
   white-space: nowrap;
 }
+
+/* ---------------- drag & drop overlay ---------------- */
+body.drag-over::after {
+  content: 'Drop images or documents to attach';
+  position: fixed;
+  inset: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--cyan);
+  background: rgba(6, 18, 26, 0.82);
+  color: var(--cyan);
+  font-size: 15px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  pointer-events: none;
+  z-index: 80;
+  text-shadow: 0 0 12px rgba(142, 245, 237, 0.5);
+}

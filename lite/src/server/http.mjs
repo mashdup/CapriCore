@@ -15,6 +15,7 @@ import { AvatarInteraction, parseAvatarCommand } from '../avatar.mjs';
 import { InitiativeService } from '../initiative.mjs';
 import { PERSONALITY_PROMPT_HEADER } from '../character/personality.mjs';
 import { communicationInstruction } from '../character/communication.mjs';
+import { extractDocument } from '../doc-extract.mjs';
 
 function isLocalEndpoint(rawUrl) {
   try {
@@ -98,13 +99,26 @@ function sanitizeAttachments(input) {
       const mime = dataUrl.slice(5, dataUrl.indexOf(';'));
       out.push({ name, kind: 'image', mime, dataUrl });
     } else {
-      const text = String(item.text ?? '').slice(0, 20000);
-      out.push({ name, kind: 'text', mime: 'text/plain', text });
+      const text = String(item.text ?? '').slice(0, MAX_TEXT_ATTACHMENT);
+      const attachment = { name, kind: 'text', mime: 'text/plain', text };
+      if (typeof item.sourceMime === 'string' && item.sourceMime) {
+        attachment.sourceMime = item.sourceMime.slice(0, 120);
+      }
+      if (typeof item.format === 'string' && item.format) {
+        attachment.format = item.format.slice(0, 40);
+      }
+      if (Number.isFinite(Number(item.chars))) {
+        attachment.chars = Math.max(0, Math.floor(Number(item.chars)));
+      }
+      if (item.truncated === true) attachment.truncated = true;
+      out.push(attachment);
     }
   }
   return out;
 }
 const MAX_AUDIO = 25_000_000;
+const MAX_DOCUMENT = 25_000_000;
+const MAX_TEXT_ATTACHMENT = 80_000;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -593,6 +607,21 @@ export function createApp({
         initiative.activity();
         runtime.queue.push(text);
         return sendJson(res, 200, { queued: true });
+      }
+      if (req.method === 'POST' && pathname === '/api/attachments/extract') {
+        const name = String(url.searchParams.get('name') ?? 'document').slice(0, 160);
+        const mime = String(url.searchParams.get('mime') ?? '').slice(0, 120);
+        let buffer;
+        try {
+          buffer = await readBody(req, MAX_DOCUMENT);
+        } catch (error) {
+          if (error?.status === 413) {
+            throw Object.assign(new Error('Document is too large (max 25 MB).'), { status: 413 });
+          }
+          throw error;
+        }
+        const extracted = extractDocument({ buffer, name, mime });
+        return sendJson(res, 200, { ok: true, ...extracted });
       }
       if (req.method === 'POST' && pathname === '/api/chat') {
         const body = await readJson(req, MAX_CHAT);

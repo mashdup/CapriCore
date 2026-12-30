@@ -104,7 +104,8 @@ export function messageContentForLlm(message, { includeImages = false } = {}) {
       if (includeImages) images.push(attachment.dataUrl);
       else textParts.push(`[image attached: ${attachment.name ?? 'image'}]`);
     } else if (attachment.kind === 'text' && typeof attachment.text === 'string') {
-      textParts.push(`[Attachment: ${attachment.name ?? 'file'}]\n${attachment.text}`);
+      const suffix = attachment.truncated ? ' (truncated)' : '';
+      textParts.push(`[Attachment: ${attachment.name ?? 'file'}${suffix}]\n${attachment.text}`);
     } else {
       textParts.push(`[attachment: ${attachment.name ?? 'file'}]`);
     }
