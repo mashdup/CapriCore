@@ -436,8 +436,9 @@ lite/
   and `python lite/tools/build-pose-assets.py` (background-keyed poses: dance, pull-up, sleep).
 - UI niceties: welcome starters on an empty chat, typing indicator, **Stop** button while
   a reply streams, **markdown rendering** in replies (headings, bold/italic, inline code,
-  fenced code blocks, lists, blockquotes, rules, and clickable links that open in the
-  system browser under Tauri; all raw HTML is escaped), message timestamps,
+  fenced code blocks, lists, blockquotes, rules, **GFM tables with column alignment and
+  horizontal scroll**, and clickable links that open in the system browser under Tauri;
+  all raw HTML is escaped), message timestamps,
   copy/regenerate/delete/edit-and-resend actions, memory search/edit/import, idle pose
   variation, idle sleep after 60 s, and `Esc` closes panels. The pet also shows a thinking
   indicator while a reply is pending.

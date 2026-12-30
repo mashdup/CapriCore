@@ -63,3 +63,39 @@ test('escapeHtml handles quotes and ampersands', () => {
     '&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;',
   );
 });
+
+test('renders GFM tables with alignment, inline formatting and escaping', () => {
+  const html = renderMarkdown(
+    [
+      '| Name | Score | Notes |',
+      '| :--- | :---: | ---: |',
+      '| **Capri** | 10 | `a|b` and [link](https://example.com) |',
+      '| <script>x</script> | 7 | plain |',
+    ].join('\n'),
+  );
+  assert.match(html, /<div class="table-wrap"><table>/);
+  assert.match(html, /<thead><tr>/);
+  assert.match(html, /<th style="text-align:left">Name<\/th>/);
+  assert.match(html, /<th style="text-align:center">Score<\/th>/);
+  assert.match(html, /<th style="text-align:right">Notes<\/th>/);
+  assert.match(html, /<strong>Capri<\/strong>/);
+  assert.match(html, /<code>a\|b<\/code>/);
+  assert.match(html, /<a href="https:\/\/example\.com"[^>]*>link<\/a>/);
+  assert.ok(!html.includes('<script>'));
+  assert.match(html, /&lt;script&gt;x&lt;\/script&gt;/);
+  assert.match(html, /<tbody><tr>.*<\/tr><tr>.*<\/tr><\/tbody>/);
+});
+
+test('table rows pad/truncate to the header and stop at non-pipe lines', () => {
+  const html = renderMarkdown(
+    ['Name | Value', '--- | ---', 'one | 1 | extra', 'two', '', 'after'].join('\n'),
+  );
+  assert.match(html, /<tr><td>one<\/td><td>1<\/td><\/tr>/);
+  assert.ok(!html.includes('extra'));
+  assert.match(html, /<p>after<\/p>/);
+  // A separator without a pipe (or with a mismatched column count) is not a table.
+  const notTable = renderMarkdown('a | b\n---\nplain');
+  assert.ok(!notTable.includes('<table>'));
+  const mismatch = renderMarkdown('a | b\n--- | --- | ---\n1 | 2');
+  assert.ok(!mismatch.includes('<table>'));
+});

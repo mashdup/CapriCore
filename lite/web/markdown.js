@@ -54,6 +54,53 @@ function renderInline(raw) {
   return text.replace(/\u0001(\d+)\u0002/g, (_, index) => tokens[Number(index)] ?? '');
 }
 
+/** Splits a markdown table row into cells, respecting code spans and escaped pipes. */
+function splitTableRow(line) {
+  let text = String(line ?? '').trim();
+  if (text.startsWith('|')) text = text.slice(1);
+  if (text.endsWith('|') && !text.endsWith('\\|')) text = text.slice(0, -1);
+  const cells = [];
+  let current = '';
+  let inCode = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '\\' && text[index + 1] === '|') {
+      current += '|';
+      index += 1;
+      continue;
+    }
+    if (char === '`') {
+      inCode = !inCode;
+      current += char;
+      continue;
+    }
+    if (char === '|' && !inCode) {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += char;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+/** Returns per-column alignment for a table separator row, or null if invalid. */
+function tableAlignment(line) {
+  if (!line || !line.includes('-')) return null;
+  const cells = splitTableRow(line);
+  if (!cells.length) return null;
+  const alignments = [];
+  for (const cell of cells) {
+    const match = /^(:)?(-+)(:)?$/.exec(cell.trim());
+    if (!match) return null;
+    alignments.push(
+      match[1] && match[3] ? 'center' : match[1] ? 'left' : match[3] ? 'right' : null,
+    );
+  }
+  return alignments;
+}
+
 /**
  * Renders markdown to sanitized HTML.
  * All raw HTML is escaped; only a safe subset of markdown is converted.
@@ -104,6 +151,43 @@ export function renderMarkdown(source) {
       out.push('<hr>');
       index += 1;
       continue;
+    }
+
+    // GFM-style table: header row + separator row with optional alignment colons.
+    if (line.includes('|') && index + 1 < lines.length && lines[index + 1].includes('|')) {
+      const alignments = tableAlignment(lines[index + 1]);
+      const headers = splitTableRow(line);
+      if (alignments && headers.length > 1 && alignments.length === headers.length) {
+        flushParagraph();
+        const rows = [];
+        index += 2;
+        while (
+          index < lines.length &&
+          lines[index].trim() &&
+          lines[index].includes('|') &&
+          !/^\s*```/.test(lines[index]) &&
+          !/^\s*#{1,6}\s/.test(lines[index])
+        ) {
+          rows.push(splitTableRow(lines[index]));
+          index += 1;
+        }
+        const cell = (tag, text, col) => {
+          const align = alignments[col];
+          const style = align ? ` style="text-align:${align}"` : '';
+          return `<${tag}${style}>${renderInline(text)}</${tag}>`;
+        };
+        const head = `<thead><tr>${headers.map((text, col) => cell('th', text, col)).join('')}</tr></thead>`;
+        const body = rows.length
+          ? `<tbody>${rows
+              .map(
+                (row) =>
+                  `<tr>${headers.map((_, col) => cell('td', row[col] ?? '', col)).join('')}</tr>`,
+              )
+              .join('')}</tbody>`
+          : '';
+        out.push(`<div class="table-wrap"><table>${head}${body}</table></div>`);
+        continue;
+      }
     }
 
     const heading = /^\s*(#{1,6})\s+(.*)$/.exec(line);

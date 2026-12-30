@@ -1765,3 +1765,37 @@ details.trace[open] > summary::before {
 .trace-approval.denied {
   color: var(--pink-soft);
 }
+
+/* ---------------- markdown tables ---------------- */
+.msg .text.markdown .table-wrap {
+  max-width: 100%;
+  margin: 8px 0;
+  overflow-x: auto;
+}
+.msg .text.markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.msg .text.markdown th,
+.msg .text.markdown td {
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  vertical-align: top;
+  text-align: left;
+  white-space: normal;
+  word-break: break-word;
+}
+.msg .text.markdown th {
+  background: rgba(142, 245, 237, 0.12);
+  color: var(--cyan);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+.msg .text.markdown tbody tr:nth-child(even) {
+  background: rgba(18, 45, 42, 0.45);
+}
+.msg .text.markdown table code {
+  white-space: nowrap;
+}
