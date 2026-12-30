@@ -13,6 +13,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { captureScreen } from '../screen.mjs';
 import { createSkillRegistry } from '../skills.mjs';
+import { createUnifiedDiff } from '../diff.mjs';
 import {
   browsePage,
   browseScreenshot,
@@ -786,9 +787,41 @@ export const TOOLS = {
       const text = String(content ?? '');
       if (text.length > 200000) throw new Error('Content is too large (max 200 KB).');
       const target = resolveScopedPath(config, file);
+      const existed = existsSync(target);
+      let before = '';
+      let canDiff = !existed;
+      if (existed) {
+        try {
+          const stat = statSync(target);
+          if (stat.isFile() && stat.size <= 400000) {
+            const raw = readFileSync(target);
+            if (!raw.includes(0)) {
+              before = raw.toString('utf8');
+              canDiff = true;
+            }
+          }
+        } catch {
+          canDiff = false;
+        }
+      }
       mkdirSync(path.dirname(target), { recursive: true });
       writeFileSync(target, text, 'utf8');
-      return { path: target, bytes: Buffer.byteLength(text) };
+      const change = canDiff
+        ? createUnifiedDiff(before, text, { path: path.basename(target) })
+        : null;
+      return {
+        path: target,
+        bytes: Buffer.byteLength(text),
+        created: !existed,
+        ...(change
+          ? {
+              additions: change.additions,
+              deletions: change.deletions,
+              diff: change.diff,
+              ...(change.truncated ? { diffTruncated: true } : {}),
+            }
+          : {}),
+      };
     },
   },
   shell: {
@@ -878,9 +911,18 @@ export const TOOLS = {
         throw new Error(
           `oldText matches ${matches} times; include more context to make it unique or set replaceAll.`,
         );
-      const updated = replaceAll ? parts.join(replace) : parts.join(replace);
+      const updated = parts.join(replace);
       writeFileSync(target, updated, 'utf8');
-      return { path: target, replaced: matches, bytes: Buffer.byteLength(updated) };
+      const change = createUnifiedDiff(text, updated, { path: path.basename(target) });
+      return {
+        path: target,
+        replaced: matches,
+        bytes: Buffer.byteLength(updated),
+        additions: change.additions,
+        deletions: change.deletions,
+        diff: change.diff,
+        ...(change.truncated ? { diffTruncated: true } : {}),
+      };
     },
   },
   load_skill: {

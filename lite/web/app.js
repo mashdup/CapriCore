@@ -377,6 +377,36 @@ function renderWelcome() {
   els.transcript.append(welcome);
 }
 
+/** Renders a collapsible unified diff block from edit/file_write tool output. */
+function renderDiffBlock(diffText, meta = {}) {
+  const details = document.createElement('details');
+  details.className = 'trace-diff';
+  const lines = String(diffText ?? '').split('\n');
+  const additions = Number.isFinite(Number(meta.additions))
+    ? Number(meta.additions)
+    : lines.filter((line) => line.startsWith('+') && !line.startsWith('+++')).length;
+  const deletions = Number.isFinite(Number(meta.deletions))
+    ? Number(meta.deletions)
+    : lines.filter((line) => line.startsWith('-') && !line.startsWith('---')).length;
+  const summary = document.createElement('summary');
+  summary.textContent = `diff${meta.file ? ` · ${meta.file}` : ''} +${additions} −${deletions}`;
+  details.append(summary);
+  const pre = document.createElement('pre');
+  for (const line of lines) {
+    if (!line) continue;
+    const span = document.createElement('span');
+    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@'))
+      span.className = 'diff-hunk';
+    else if (line.startsWith('+')) span.className = 'diff-add';
+    else if (line.startsWith('-')) span.className = 'diff-del';
+    else span.className = 'diff-ctx';
+    span.textContent = `${line}\n`;
+    pre.append(span);
+  }
+  details.append(pre);
+  return details;
+}
+
 function renderHistory(messages) {
   els.transcript.innerHTML = '';
   const visible = messages.filter((m) => m.role === 'user' || m.role === 'assistant');
@@ -444,6 +474,7 @@ function renderEntryHistory(entries, messages = []) {
         row.textContent = `${item.ok === false ? '✕' : '✓'} ${item.name}`;
       }
       details.append(row);
+      if (item.type === 'tool' && item.diff) details.append(renderDiffBlock(item.diff, item));
     }
     bubble.insertBefore(details, bubbleText(bubble));
   };
@@ -490,13 +521,30 @@ function renderEntryHistory(entries, messages = []) {
     if (entry.kind === 'tool_result') {
       const callId = entry.data?.toolCallId;
       const item = callId ? toolIndexById.get(callId) : null;
-      if (item) item.ok = entry.data?.ok !== false;
-      else
-        pendingTrace.push({
-          type: 'tool',
-          name: entry.data?.name ?? 'tool',
-          ok: entry.data?.ok !== false,
-        });
+      const target = item ?? {
+        type: 'tool',
+        name: entry.data?.name ?? 'tool',
+        ok: entry.data?.ok !== false,
+      };
+      if (!item) pendingTrace.push(target);
+      target.ok = entry.data?.ok !== false;
+      try {
+        const parsed = JSON.parse(entry.content || 'null');
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          typeof parsed.diff === 'string' &&
+          parsed.diff
+        ) {
+          target.diff = parsed.diff;
+          target.file =
+            typeof parsed.path === 'string' ? parsed.path.split(/[\\/]/).pop() : undefined;
+          target.additions = parsed.additions;
+          target.deletions = parsed.deletions;
+        }
+      } catch {
+        // Non-JSON tool result; nothing extra to show.
+      }
       continue;
     }
     if (entry.kind === 'event' && entry.data?.type === 'todo') {
@@ -719,6 +767,8 @@ async function sendMessage(text) {
   }
   els.input.value = '';
   state.pendingAttachments = [];
+  clearSpeechQueue();
+  stopPlayback();
   renderAttachmentTray();
   autoResize();
   clearWelcome();
@@ -888,6 +938,7 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
             note.className = 'trace-note';
             note.textContent = event.text;
             ensureTrace().append(note);
+            if (state.ttsOn) queueSpeech(event.text);
             scrollToBottom();
           } else if (event.type === 'answer_reset') {
             finalText = '';
@@ -928,6 +979,7 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
               chip.classList.add('done');
               if (!event.ok) chip.classList.add('fail');
               chip.textContent = `${event.ok ? '✓' : '✕'} ${event.name}`;
+              if (event.diff) ensureTrace().append(renderDiffBlock(event.diff, event));
             } else {
               chip.textContent = `🔧 ${event.name}`;
             }
@@ -970,7 +1022,7 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
       isLast: true,
     });
     updateLastAssistantActions();
-    if (finalText && state.ttsOn) speak(finalText);
+    if (finalText && state.ttsOn) queueSpeech(finalText);
     await refreshSessions().catch(() => {});
     keepAtBottom();
   } catch (error) {
@@ -1012,6 +1064,7 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
 
 function stopGenerating() {
   state.chatController?.abort();
+  clearSpeechQueue();
   stopPlayback();
 }
 
@@ -1047,6 +1100,29 @@ function stopPlayback() {
   }
   current.sources.clear();
   setSpeaking(false);
+  current.finish?.();
+}
+
+let speechQueue = Promise.resolve();
+let speechGeneration = 0;
+
+function clearSpeechQueue() {
+  speechGeneration += 1;
+  speechQueue = Promise.resolve();
+}
+
+/** Speaks text after any already-queued speech finishes (commentary then final answer). */
+function queueSpeech(text) {
+  const clean = String(text ?? '').trim();
+  if (!clean || !state.ttsOn) return speechQueue;
+  const generation = speechGeneration;
+  speechQueue = speechQueue
+    .then(async () => {
+      if (generation !== speechGeneration || !state.ttsOn) return;
+      await speak(clean);
+    })
+    .catch(() => {});
+  return speechQueue;
 }
 
 async function speak(text) {
@@ -1055,11 +1131,16 @@ async function speak(text) {
   if (!ctx) return speakBuffered(text);
 
   const controller = new AbortController();
+  let finishPlayback;
+  const finished = new Promise((resolve) => {
+    finishPlayback = resolve;
+  });
   const current = {
     controller,
     sources: new Set(),
     nextTime: ctx.currentTime + 0.12,
     active: 0,
+    finish: finishPlayback,
   };
   playback = current;
   setSpeaking(true);
@@ -1113,6 +1194,7 @@ async function speak(text) {
         if (current.active === 0 && playback === current) {
           playback = null;
           setSpeaking(false);
+          finishPlayback?.();
         }
       };
     }
@@ -1120,6 +1202,7 @@ async function speak(text) {
     if (current.active === 0 && playback === current) {
       playback = null;
       setSpeaking(false);
+      finishPlayback?.();
     }
   } catch (error) {
     if (error?.name !== 'AbortError') console.warn('TTS failed', error);
@@ -1127,7 +1210,9 @@ async function speak(text) {
       playback = null;
       setSpeaking(false);
     }
+    finishPlayback?.();
   }
+  await finished;
 }
 
 async function speakBuffered(text) {
@@ -1141,11 +1226,16 @@ async function speakBuffered(text) {
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
     const audio = new Audio(url);
-    audio.addEventListener('ended', () => {
-      setSpeaking(false);
-      URL.revokeObjectURL(url);
+    await new Promise((resolve) => {
+      const done = () => {
+        URL.revokeObjectURL(url);
+        setSpeaking(false);
+        resolve();
+      };
+      audio.addEventListener('ended', done, { once: true });
+      audio.addEventListener('error', done, { once: true });
+      audio.play().catch(done);
     });
-    await audio.play().catch(() => setSpeaking(false));
   } catch (error) {
     setSpeaking(false);
     console.warn('TTS failed', error);
@@ -1224,6 +1314,8 @@ async function refreshSessions() {
 }
 
 async function loadSession(id) {
+  clearSpeechQueue();
+  stopPlayback();
   state.sessionId = id;
   localStorage.setItem('capri.session', id);
   const data = await (await api(`/api/sessions/${encodeURIComponent(id)}`)).json();
@@ -1488,7 +1580,7 @@ async function pollInitiative() {
       }
     });
     if (note.mood) setMood(note.mood);
-    if (state.ttsOn && note.text) speak(note.text);
+    if (state.ttsOn && note.text) queueSpeech(note.text);
     keepAtBottom();
   } catch {
     // Core offline; try again on the next poll.

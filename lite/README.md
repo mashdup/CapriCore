@@ -216,6 +216,13 @@ here` are also answered locally and drive pose/movement commands; the pet window
     in-character progress notes at meaningful points (prompt guidance: ≤ ~12 words, not
     every call, 4 notes/turn max, 280 chars each). Streamed as `commentary` +
     `answer_reset` events, persisted in `assistant_step` entries; final answers stay clean.
+    When spoken replies are on, commentary is **spoken too** through a serialized TTS queue
+    (commentary plays as it arrives, then the final answer waits its turn; Stop, a new
+    message or switching chats clears the queue).
+  - **Write/edit diffs** — `edit` and `file_write` return a unified diff (additions /
+    deletions / hunks, capped ~6 KB, computed with a zero-dependency line diff). Tool
+    events include the diff metadata and the work trace renders a collapsible
+    `diff · file +N −M` block with coloured lines (live and when reloaded from entries).
   - **Steering** — while a reply/tool loop is running, the composer stays enabled. Sending
     a message calls `POST /api/steer` (queued for the active turn, shown as a dashed
     “steering…” bubble) and the core injects it right before the next model request
@@ -379,6 +386,7 @@ lite/
     store/db.mjs            SQLite sessions, messages, attachments, summaries, FTS5 memory
     memory.mjs              dedupe, embeddings, hybrid recall, auto-extract, summarize
     vault.mjs               encrypted private notes + private conversation (AES-256-GCM, scrypt)
+    diff.mjs                line-based unified diff for edit/file_write
     skills.mjs              SKILL.md discovery + on-demand skill registry
     extensions.mjs          extension loader (custom tools + tool_call hooks)
   skills/                   bundled SKILL.md skills (browser-research, coding-task, form-filling)

@@ -1667,3 +1667,53 @@ details.trace[open] > summary::before {
   color: var(--yellow);
   margin-bottom: 4px;
 }
+
+/* ---------------- tool diffs in work trace ---------------- */
+.trace-diff {
+  margin: 4px 0 6px;
+  padding: 4px 0 4px 8px;
+  border-left: 2px solid rgba(255, 84, 154, 0.45);
+}
+.trace-diff > summary {
+  cursor: pointer;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--pink-soft);
+  list-style: none;
+}
+.trace-diff > summary::-webkit-details-marker {
+  display: none;
+}
+.trace-diff > summary::before {
+  content: '▸ ';
+  color: var(--pink);
+}
+.trace-diff[open] > summary::before {
+  content: '▾ ';
+}
+.trace-diff pre {
+  margin: 5px 0 0;
+  padding: 6px 8px;
+  max-height: 220px;
+  overflow: auto;
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  background: rgba(7, 16, 20, 0.75);
+  border: 1px solid rgba(44, 106, 102, 0.45);
+  white-space: pre;
+}
+.diff-add {
+  color: #7ff0a2;
+}
+.diff-del {
+  color: #ff9aaa;
+}
+.diff-hunk {
+  color: var(--muted);
+}
+.diff-ctx {
+  color: var(--text);
+  opacity: 0.85;
+}

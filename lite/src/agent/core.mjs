@@ -761,13 +761,6 @@ export class AgentCore {
               outcome = { error: String(error?.message ?? error) };
             }
           }
-          emit({
-            type: 'tool',
-            id: call.id,
-            name: call.name,
-            status: 'done',
-            ok: !outcome.error,
-          });
           let result = outcome.error ? { error: outcome.error } : outcome.result;
           let imageDataUrl = null;
           let imageLabel = "Screenshot of the owner's screen (just captured):";
@@ -778,6 +771,29 @@ export class AgentCore {
             const { imageDataUrl: _omit, imageLabel: _omitLabel, ...rest } = result;
             result = rest;
           }
+          const diffEvent =
+            result && typeof result === 'object' && typeof result.diff === 'string' && result.diff
+              ? {
+                  diff: result.diff.slice(0, 6000),
+                  ...(typeof result.path === 'string'
+                    ? { file: result.path.split(/[\\/]/).pop() }
+                    : {}),
+                  ...(Number.isFinite(Number(result.additions))
+                    ? { additions: Number(result.additions) }
+                    : {}),
+                  ...(Number.isFinite(Number(result.deletions))
+                    ? { deletions: Number(result.deletions) }
+                    : {}),
+                }
+              : {};
+          emit({
+            type: 'tool',
+            id: call.id,
+            name: call.name,
+            status: 'done',
+            ok: !outcome.error,
+            ...diffEvent,
+          });
           const resultContent = JSON.stringify(result);
           messages.push({
             role: 'tool',
