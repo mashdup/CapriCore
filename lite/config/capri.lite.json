@@ -62,6 +62,10 @@
     "maxChars": 6000,
     "cookieJar": true
   },
+  "vault": {
+    "autoLockMinutes": 5,
+    "allowExternalApi": false
+  },
   "character": {
     "id": "capri",
     "name": "Capri"

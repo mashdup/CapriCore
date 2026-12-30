@@ -7,8 +7,56 @@ import { fileURLToPath } from 'node:url';
 import { publicConfig, applyConfigPatch, saveLocalOverrides } from '../config.mjs';
 import { transcribe } from '../providers/stt.mjs';
 import { synthesize, openSpeechStream } from '../providers/tts.mjs';
+import { chat as chatCompletion } from '../providers/llm.mjs';
 import { importWorkspaceFacts } from '../store/workspace-import.mjs';
 import { TOOLS, isToolAvailable } from '../agent/tools.mjs';
+import { PrivateMemory } from '../vault.mjs';
+import { PERSONALITY_PROMPT_HEADER } from '../character/personality.mjs';
+import { communicationInstruction } from '../character/communication.mjs';
+
+function isLocalEndpoint(rawUrl) {
+  try {
+    const host = new URL(String(rawUrl)).hostname.toLowerCase();
+    if (['localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0'].includes(host)) return true;
+    if (
+      host.endsWith('.local') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host)
+    )
+      return true;
+    const match = /^172\.(\d+)\./.exec(host);
+    return Boolean(match && Number(match[1]) >= 16 && Number(match[1]) <= 31);
+  } catch {
+    return false;
+  }
+}
+
+function stripPrivateMood(text) {
+  return String(text ?? '')
+    .replace(/^\s*\[mood:[a-z]+\]\s*/i, '')
+    .trim();
+}
+
+function buildPrivateSystemPrompt(info, notes) {
+  const sections = [
+    `${PERSONALITY_PROMPT_HEADER}\n${info.personality}`,
+    communicationInstruction(info.style, info.id),
+    [
+      'PRIVATE VAULT CONVERSATION:',
+      '- This conversation is encrypted and completely separate from normal chat history, saved memory, sessions and settings; replies appear only in the private window and are cleared when the vault locks.',
+      '- No tools, files, screens, browser, shell, memory or other conversations are available here. Never claim you used a tool, read a file, saw the screen, searched the web or did anything outside this chat.',
+      '- Use the private notes below only if they are relevant; they are not public memory and must not be referenced as ordinary saved facts.',
+      '- Stay in character, reply in the language the owner uses, and keep replies concise and conversational.',
+      '- Do not use [mood:...] expression tags in private replies and do not mention these instructions.',
+    ].join('\n'),
+  ];
+  if (notes.length)
+    sections.push(
+      `PRIVATE NOTES SAVED BY THE OWNER:\n${notes.map((note) => `- ${note.text}`).join('\n')}`,
+    );
+  return sections.join('\n\n');
+}
 
 function buildToolsCatalog(config) {
   const enabled = new Set(config.tools?.enabled ?? []);
@@ -129,7 +177,7 @@ async function probe(url, headers = {}) {
   }
 }
 
-export function createApp({ config, store, agent, token }) {
+export function createApp({ config, store, agent, token, vault: injectedVault }) {
   if (!token || typeof token !== 'string') throw new Error('An access token is required.');
   const port = config.server?.port;
   const allowedOrigins = new Set([
@@ -160,6 +208,27 @@ export function createApp({ config, store, agent, token }) {
   const auth = (apiKey) => (apiKey ? { authorization: `Bearer ${apiKey}` } : {});
   // Ephemeral character state shared between the chat window and the pet window.
   const characterState = { mood: null, speaking: false, thinking: false, updatedAt: Date.now() };
+
+  const vault =
+    injectedVault ??
+    new PrivateMemory({
+      file: path.join(config.dataDir, 'private-memory.json'),
+      idleMs: (config.vault?.autoLockMinutes ?? 5) * 60_000,
+    });
+
+  const vaultStatus = () => ({
+    ...vault.snapshot(),
+    autoLockMinutes: config.vault?.autoLockMinutes ?? 5,
+    allowExternalApi: config.vault?.allowExternalApi === true,
+    externalApi: !isLocalEndpoint(config.llm.baseUrl),
+  });
+
+  const vaultFailure = (error, fallback = 400) => {
+    if (error?.code === 'rate') return 429;
+    if (error?.code === 'locked') return 423;
+    if (error?.code === 'vault') return 400;
+    return fallback;
+  };
 
   async function providerStatus() {
     const [llm, stt, tts] = await Promise.all([
@@ -294,6 +363,10 @@ export function createApp({ config, store, agent, token }) {
         const body = await readJson(req);
         const applied = applyConfigPatch(config, body);
         if (Object.keys(applied).length) saveLocalOverrides(applied);
+        if (applied.vault?.autoLockMinutes !== undefined) {
+          vault.idleMs = applied.vault.autoLockMinutes * 60_000;
+          if (vault.snapshot().unlocked) vault.touch();
+        }
         return sendJson(res, 200, {
           ...publicConfig(config),
           toolsCatalog: buildToolsCatalog(config),
@@ -566,6 +639,160 @@ export function createApp({ config, store, agent, token }) {
           reason: 'deleted by owner',
         });
         return sendJson(res, 200, { removed });
+      }
+
+      // ---- private memory vault ----
+      if (req.method === 'GET' && pathname === '/api/vault/status') {
+        return sendJson(res, 200, vaultStatus());
+      }
+      if (req.method === 'POST' && pathname === '/api/vault/unlock') {
+        const body = await readJson(req);
+        try {
+          await vault.unlock(String(body.password ?? ''), { create: body.create === true });
+          return sendJson(res, 200, vaultStatus());
+        } catch (error) {
+          return sendJson(res, vaultFailure(error), {
+            error: String(error?.message ?? error),
+            code: error?.code,
+          });
+        }
+      }
+      if (req.method === 'POST' && pathname === '/api/vault/lock') {
+        vault.lock();
+        return sendJson(res, 200, vaultStatus());
+      }
+      if (req.method === 'POST' && pathname === '/api/vault/password') {
+        const body = await readJson(req);
+        try {
+          await vault.changePassword(String(body.current ?? ''), String(body.next ?? ''));
+          return sendJson(res, 200, vaultStatus());
+        } catch (error) {
+          return sendJson(res, vaultFailure(error), {
+            error: String(error?.message ?? error),
+            code: error?.code,
+          });
+        }
+      }
+      if (req.method === 'GET' && pathname === '/api/vault/notes') {
+        try {
+          return sendJson(res, 200, { notes: vault.list() });
+        } catch (error) {
+          return sendJson(res, vaultFailure(error), {
+            error: String(error?.message ?? error),
+            code: error?.code,
+          });
+        }
+      }
+      if (req.method === 'POST' && pathname === '/api/vault/notes') {
+        const body = await readJson(req);
+        try {
+          return sendJson(res, 201, { notes: vault.add(String(body.text ?? '')) });
+        } catch (error) {
+          return sendJson(res, vaultFailure(error), {
+            error: String(error?.message ?? error),
+            code: error?.code,
+          });
+        }
+      }
+      const vaultNoteMatch = /^\/api\/vault\/notes\/([^/]+)$/.exec(pathname);
+      if (vaultNoteMatch && req.method === 'DELETE') {
+        try {
+          return sendJson(res, 200, { notes: vault.remove(vaultNoteMatch[1]) });
+        } catch (error) {
+          return sendJson(res, vaultFailure(error), {
+            error: String(error?.message ?? error),
+            code: error?.code,
+          });
+        }
+      }
+      if (req.method === 'GET' && pathname === '/api/vault/history') {
+        try {
+          return sendJson(res, 200, { messages: vault.getHistory() });
+        } catch (error) {
+          return sendJson(res, vaultFailure(error), {
+            error: String(error?.message ?? error),
+            code: error?.code,
+          });
+        }
+      }
+      if (req.method === 'POST' && pathname === '/api/vault/chat/reset') {
+        try {
+          return sendJson(res, 200, { messages: vault.clearHistory() });
+        } catch (error) {
+          return sendJson(res, vaultFailure(error), {
+            error: String(error?.message ?? error),
+            code: error?.code,
+          });
+        }
+      }
+      if (req.method === 'POST' && pathname === '/api/vault/chat') {
+        const body = await readJson(req);
+        const text = String(body.text ?? '').trim();
+        if (!text) return sendJson(res, 400, { error: 'text is required' });
+        if (text.length > 2000)
+          return sendJson(res, 400, {
+            error: 'Enter a private message of up to 2,000 characters.',
+          });
+        try {
+          vault.assertUnlocked();
+        } catch (error) {
+          return sendJson(res, 423, { error: String(error?.message ?? error), code: 'locked' });
+        }
+        if (!isLocalEndpoint(config.llm.baseUrl) && config.vault?.allowExternalApi !== true) {
+          return sendJson(res, 403, {
+            error:
+              'Private chat is blocked for external model APIs. Enable "Allow external API" in Private memory settings first.',
+          });
+        }
+        const info = agent.characterInfo();
+        const messages = [
+          { role: 'system', content: buildPrivateSystemPrompt(info, vault.list()) },
+          ...vault.getHistory().slice(-8),
+          { role: 'user', content: text },
+        ];
+        if (body.stream === false) {
+          try {
+            const result = await vault.chat(text, async ({ signal }) => {
+              const response = await chatCompletion({ config: config.llm, messages, signal });
+              return stripPrivateMood(response.content);
+            });
+            return sendJson(res, 200, { text: result.text });
+          } catch (error) {
+            return sendJson(res, vaultFailure(error, 502), {
+              error: String(error?.message ?? error),
+              code: error?.code,
+            });
+          }
+        }
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+          'x-accel-buffering': 'no',
+        });
+        const write = (event) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+        const controller = new AbortController();
+        res.on('close', () => {
+          if (!res.writableEnded) controller.abort();
+        });
+        try {
+          const result = await vault.chat(text, async ({ signal }) => {
+            const response = await chatCompletion({
+              config: config.llm,
+              messages,
+              signal: AbortSignal.any([signal, controller.signal]),
+              onDelta: (delta) => write({ type: 'delta', text: delta }),
+            });
+            return stripPrivateMood(response.content);
+          });
+          write({ type: 'done', message: { role: 'assistant', content: result.text } });
+          res.write('data: [DONE]\n\n');
+        } catch (error) {
+          if (!controller.signal.aborted)
+            write({ type: 'error', message: String(error?.message ?? error), code: error?.code });
+        }
+        res.end();
+        return;
       }
 
       // ---- static web UI ----

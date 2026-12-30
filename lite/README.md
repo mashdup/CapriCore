@@ -159,6 +159,18 @@ the active style is injected into every system prompt.
 - **Shell** (disabled by default) — the `shell` tool runs local commands with a timeout and
   optional `shell.allowedCommands` prefixes. Enable it with the **shell** toggle in
   **Settings → Tools** (or `CAPRI_LITE_SHELL=1`).
+- **Private memory vault** (🔒 in the toolbar, or **Settings → Private memory**) — a
+  password-protected encrypted store for private notes and a private conversation with Capri.
+  Notes and vault metadata live in `data/private-memory.json`, encrypted with AES-256-GCM
+  using a key derived from the password (scrypt N=32768/r=8/p=3, random salt); the password
+  is never stored. Private chat **bypasses normal history, saved memory and tools** (no tool
+  schemas are sent, nothing is written to sessions/memory, replies clear when locked) and
+  keeps at most the last 8 messages in memory only. The vault locks explicitly (**Lock**),
+  after 5 minutes idle (`vault.autoLockMinutes`), or when the vault/settings panels close.
+  Failed unlocks back off (1s → 30s after repeated failures). When the LLM endpoint is not
+  local, private chat stays blocked until **Allow the selected external API**
+  (`vault.allowExternalApi`) is enabled. Unlock once to add/remove up to 200 notes (1,200
+  chars each) and change the password; a forgotten password cannot be recovered.
 - **Sight (screen vision)** — a `look_at_screen` tool (toggle in **Settings → Tools**) that
   Capri decides to use when the conversation calls for it (e.g. the owner asks what's on
   their screen). Capture is native: the desktop shell binary (`--capture-screen`) hides
@@ -240,6 +252,15 @@ The core listens on `127.0.0.1` only and is locked down:
 | `PUT`                  | `/api/character/style`             | `{ style }` — neutral / romantic / business / wild                                                  |
 | `PUT`                  | `/api/character/personality`       | `{ personality }` — save owner edits                                                                |
 | `POST`                 | `/api/character/personality/reset` | Restore the factory Capri persona                                                                   |
+| `GET`                  | `/api/vault/status`                | `{ exists, unlocked, count, autoLockMinutes, allowExternalApi, externalApi }`                       |
+| `POST`                 | `/api/vault/unlock`                | `{ password, create? }` — create or unlock the encrypted vault                                      |
+| `POST`                 | `/api/vault/lock`                  | Lock and clear private replies                                                                      |
+| `POST`                 | `/api/vault/password`              | `{ current, next }` — re-key the vault                                                              |
+| `GET`/`POST`           | `/api/vault/notes`                 | List / add private notes (unlocked only; `423` when locked)                                         |
+| `DELETE`               | `/api/vault/notes/:id`             | Remove a private note                                                                               |
+| `GET`                  | `/api/vault/history`               | Current private conversation (memory-only, cleared on lock)                                         |
+| `POST`                 | `/api/vault/chat`                  | `{ text, stream? }` — private chat (no tools, no memory, no normal history) → SSE or JSON           |
+| `POST`                 | `/api/vault/chat/reset`            | Clear the private conversation                                                                      |
 
 ## How a turn works
 
@@ -279,6 +300,7 @@ lite/
     providers/tts.mjs       /audio/speech
     store/db.mjs            SQLite sessions, messages, attachments, summaries, FTS5 memory
     memory.mjs              dedupe, embeddings, hybrid recall, auto-extract, summarize
+    vault.mjs               encrypted private notes + private conversation (AES-256-GCM, scrypt)
     providers/embeddings.mjs local hashed embeddings + optional remote /embeddings
     agent/tools.mjs         tool registry + OpenAI schemas
     browser.mjs             Blood Browser CLI runner (browse, screenshot, extract, eval)

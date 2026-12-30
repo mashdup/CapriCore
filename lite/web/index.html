@@ -32,6 +32,7 @@
           <button id="new-chat" class="ghost" title="New conversation">＋</button>
           <button id="reset-chat" class="ghost" title="Clear this conversation">⟲</button>
           <button id="toggle-memory" class="ghost" title="Memory">🧠</button>
+          <button id="toggle-vault" class="ghost" title="Private memory">🔒</button>
           <button id="toggle-settings" class="ghost" title="Settings">⚙</button>
         </div>
         <div class="window-controls">
@@ -133,6 +134,81 @@
         </p>
       </div>
     </aside>
+
+    <div id="vault-modal" class="vault-modal" hidden>
+      <div class="vault-card" role="dialog" aria-modal="true" aria-label="Private memory">
+        <div class="panel-header">
+          <h2>Private memory <span class="vault-badge">encrypted</span></h2>
+          <button id="vault-close" class="ghost" type="button" title="Close (locks vault)">
+            ✕
+          </button>
+        </div>
+        <div id="vault-lock-view" class="vault-lock-view" hidden>
+          <p class="hint" id="vault-lock-hint"></p>
+          <form id="vault-unlock-form" class="vault-form">
+            <input
+              id="vault-password"
+              type="password"
+              autocomplete="current-password"
+              placeholder="Password (8+ characters)"
+              minlength="8"
+              maxlength="256"
+              required
+            />
+            <input
+              id="vault-password-confirm"
+              type="password"
+              autocomplete="new-password"
+              placeholder="Repeat password"
+              minlength="8"
+              maxlength="256"
+              hidden
+            />
+            <button id="vault-unlock-submit" type="submit">Unlock</button>
+          </form>
+          <p class="vault-error" id="vault-error"></p>
+          <p class="hint">
+            Encrypted on this PC. Notes are stored encrypted; private chat clears when locked. A
+            forgotten password cannot be recovered.
+          </p>
+        </div>
+        <div id="vault-chat-view" class="vault-chat-view" hidden>
+          <div class="vault-chat-head">
+            <span id="vault-chat-status" class="hint"></span>
+            <div class="vault-chat-actions">
+              <button
+                id="vault-clear"
+                class="ghost"
+                type="button"
+                title="Clear private conversation"
+              >
+                Clear
+              </button>
+              <button
+                id="vault-lock-btn"
+                class="ghost"
+                type="button"
+                title="Lock and clear private replies"
+              >
+                Lock
+              </button>
+            </div>
+          </div>
+          <div id="vault-messages" class="vault-messages"></div>
+          <form id="vault-chat-form" class="vault-chat-form">
+            <textarea
+              id="vault-input"
+              rows="2"
+              maxlength="2000"
+              placeholder="Private message to Capri…"
+            ></textarea>
+            <button id="vault-send" type="submit">Send</button>
+          </form>
+          <p class="vault-error" id="vault-chat-error"></p>
+          <p class="hint">Bypasses normal history, memory and tools. Replies clear when locked.</p>
+        </div>
+      </div>
+    </div>
 
     <script type="module" src="app.js"></script>
   </body>

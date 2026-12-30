@@ -61,6 +61,7 @@ const state = {
   chatController: null,
   pendingAttachments: [],
   services: null,
+  vault: { status: null, messages: [], streaming: false, controller: null },
 };
 
 const els = {
@@ -74,6 +75,7 @@ const els = {
   newChat: $('#new-chat'),
   resetChat: $('#reset-chat'),
   toggleMemory: $('#toggle-memory'),
+  toggleVault: $('#toggle-vault'),
   toggleSettings: $('#toggle-settings'),
   transcript: $('#transcript'),
   input: $('#input'),
@@ -105,6 +107,24 @@ const els = {
   personalitySave: $('#personality-save'),
   personalityReset: $('#personality-reset'),
   personalityStatus: $('#personality-status'),
+  vaultModal: $('#vault-modal'),
+  vaultClose: $('#vault-close'),
+  vaultLockView: $('#vault-lock-view'),
+  vaultLockHint: $('#vault-lock-hint'),
+  vaultUnlockForm: $('#vault-unlock-form'),
+  vaultPassword: $('#vault-password'),
+  vaultPasswordConfirm: $('#vault-password-confirm'),
+  vaultUnlockSubmit: $('#vault-unlock-submit'),
+  vaultError: $('#vault-error'),
+  vaultChatView: $('#vault-chat-view'),
+  vaultChatStatus: $('#vault-chat-status'),
+  vaultClear: $('#vault-clear'),
+  vaultLockBtn: $('#vault-lock-btn'),
+  vaultMessages: $('#vault-messages'),
+  vaultChatForm: $('#vault-chat-form'),
+  vaultInput: $('#vault-input'),
+  vaultSend: $('#vault-send'),
+  vaultChatError: $('#vault-chat-error'),
 };
 
 function authHeaders(extra = {}) {
@@ -1136,6 +1156,493 @@ async function curateMemory() {
   }
 }
 
+// ---- private memory vault ----
+async function vaultApi(path, options = {}) {
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: authHeaders({
+      ...(options.body && !(options.body instanceof Blob)
+        ? { 'content-type': 'application/json' }
+        : {}),
+      ...(options.headers ?? {}),
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.error || `Request failed (${response.status})`);
+    error.status = response.status;
+    error.code = data.code;
+    throw error;
+  }
+  return data;
+}
+
+function vaultStatusLabel(status) {
+  if (!status?.exists) return 'Not set up';
+  if (!status.unlocked) return 'Locked';
+  return `Unlocked · ${status.count ?? 0} note${status.count === 1 ? '' : 's'}`;
+}
+
+function updateVaultUi() {
+  const status = state.vault.status;
+  const unlocked = Boolean(status?.unlocked);
+  els.toggleVault.classList.toggle('active', unlocked);
+  els.toggleVault.title = unlocked ? 'Private memory (unlocked)' : 'Private memory (locked)';
+}
+
+async function refreshVaultStatus() {
+  state.vault.status = await vaultApi('/api/vault/status');
+  updateVaultUi();
+  return state.vault.status;
+}
+
+async function submitVaultUnlock(password, confirmValue, create) {
+  if (create && password !== confirmValue) throw new Error('The passwords do not match.');
+  const status = await vaultApi('/api/vault/unlock', {
+    method: 'POST',
+    body: JSON.stringify({ password, create }),
+  });
+  state.vault.status = status;
+  updateVaultUi();
+  return status;
+}
+
+function renderVaultLockView(status) {
+  els.vaultChatView.hidden = true;
+  els.vaultLockView.hidden = false;
+  els.vaultError.textContent = '';
+  const create = !status?.exists;
+  els.vaultLockHint.textContent = create
+    ? 'Create a password of at least 8 characters to set up your encrypted vault.'
+    : 'Unlock your encrypted vault to see private notes and talk privately.';
+  els.vaultPassword.value = '';
+  els.vaultPasswordConfirm.value = '';
+  els.vaultPasswordConfirm.hidden = !create;
+  els.vaultUnlockSubmit.textContent = create ? 'Create vault' : 'Unlock';
+  els.vaultPassword.autocomplete = create ? 'new-password' : 'current-password';
+  els.vaultPassword.placeholder = create ? 'New password (8+ characters)' : 'Password';
+}
+
+function renderVaultMessages() {
+  els.vaultMessages.innerHTML = '';
+  if (!state.vault.messages.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint vault-empty';
+    empty.textContent =
+      'Private conversation. Nothing here touches your normal history, memory or tools.';
+    els.vaultMessages.append(empty);
+    return;
+  }
+  for (const message of state.vault.messages) {
+    const item = document.createElement('div');
+    item.className = `vault-msg ${message.role}`;
+    const body = document.createElement('div');
+    body.className = 'vault-msg-body';
+    if (message.role === 'assistant') setMarkdown(body, message.content);
+    else body.textContent = message.content;
+    item.append(body);
+    els.vaultMessages.append(item);
+  }
+  els.vaultMessages.scrollTop = els.vaultMessages.scrollHeight;
+}
+
+function renderVaultChatView() {
+  els.vaultLockView.hidden = true;
+  els.vaultChatView.hidden = false;
+  const status = state.vault.status;
+  const minutes = status?.autoLockMinutes ?? 5;
+  els.vaultChatStatus.textContent = status?.externalApi
+    ? `Encrypted · external API allowed · auto-locks after ${minutes} min`
+    : `Encrypted · local model · auto-locks after ${minutes} min`;
+  renderVaultMessages();
+}
+
+async function refreshVaultModal() {
+  try {
+    const status = await refreshVaultStatus();
+    if (!status.unlocked) {
+      state.vault.messages = [];
+      renderVaultLockView(status);
+    } else {
+      const { messages } = await vaultApi('/api/vault/history');
+      state.vault.messages = Array.isArray(messages) ? messages : [];
+      renderVaultChatView();
+    }
+  } catch (error) {
+    els.vaultError.textContent = String(error.message ?? error);
+  }
+  renderVaultSettings();
+}
+
+async function openVaultModal() {
+  els.vaultModal.hidden = false;
+  els.vaultError.textContent = '';
+  els.vaultChatError.textContent = '';
+  await refreshVaultModal();
+  if (!els.vaultLockView.hidden) els.vaultPassword.focus();
+  else els.vaultInput.focus();
+}
+
+async function lockVault() {
+  if (state.vault.controller) {
+    state.vault.controller.abort();
+    state.vault.controller = null;
+  }
+  try {
+    state.vault.status = await vaultApi('/api/vault/lock', { method: 'POST' });
+  } catch {
+    state.vault.status = { ...(state.vault.status ?? {}), unlocked: false, count: 0 };
+  }
+  state.vault.messages = [];
+  state.vault.streaming = false;
+  updateVaultUi();
+  if (!els.vaultModal.hidden) renderVaultLockView(state.vault.status);
+  renderVaultSettings();
+}
+
+function closeVaultModal() {
+  els.vaultModal.hidden = true;
+  if (state.vault.controller) {
+    state.vault.controller.abort();
+    state.vault.controller = null;
+  }
+  maybeLockOnPanelsClosed();
+}
+
+function maybeLockOnPanelsClosed() {
+  if (!els.vaultModal.hidden || !els.settingsPanel.hidden) return;
+  if (state.vault.status?.unlocked) void lockVault();
+}
+
+async function sendVaultMessage() {
+  const text = els.vaultInput.value.trim();
+  if (!text || state.vault.streaming) return;
+  if (text.length > 2000) {
+    els.vaultChatError.textContent = 'Private messages are limited to 2,000 characters.';
+    return;
+  }
+  els.vaultChatError.textContent = '';
+  els.vaultInput.value = '';
+  state.vault.streaming = true;
+  els.vaultSend.disabled = true;
+  els.vaultInput.disabled = true;
+  const userMessage = { role: 'user', content: text };
+  state.vault.messages.push(userMessage);
+  renderVaultMessages();
+
+  const assistantItem = document.createElement('div');
+  assistantItem.className = 'vault-msg assistant';
+  const assistantBody = document.createElement('div');
+  assistantBody.className = 'vault-msg-body';
+  const typing = document.createElement('div');
+  typing.className = 'typing';
+  typing.innerHTML = '<i></i><i></i><i></i>';
+  assistantBody.append(typing);
+  assistantItem.append(assistantBody);
+  els.vaultMessages.append(assistantItem);
+  els.vaultMessages.scrollTop = els.vaultMessages.scrollHeight;
+
+  let streamed = '';
+  const controller = new AbortController();
+  state.vault.controller = controller;
+  try {
+    const response = await fetch(`${API_BASE}/api/vault/chat`, {
+      method: 'POST',
+      headers: authHeaders({ 'content-type': 'application/json' }),
+      body: JSON.stringify({ text, stream: true }),
+      signal: controller.signal,
+    });
+    if (!response.ok || !response.body) {
+      const detail = await response.json().catch(() => ({}));
+      const error = new Error(detail.error || `Private chat failed (${response.status})`);
+      error.status = response.status;
+      error.code = detail.code;
+      throw error;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finished = false;
+    let replyText = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary;
+      while ((boundary = buffer.indexOf('\n\n')) >= 0) {
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        for (const line of block.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === '[DONE]') continue;
+          let event;
+          try {
+            event = JSON.parse(data);
+          } catch {
+            continue;
+          }
+          if (event.type === 'delta') {
+            if (!streamed) typing.remove();
+            streamed += event.text;
+            setMarkdown(assistantBody, streamed);
+            els.vaultMessages.scrollTop = els.vaultMessages.scrollHeight;
+          } else if (event.type === 'done') {
+            finished = true;
+            replyText = event.message?.content ?? streamed;
+            typing.remove();
+            setMarkdown(assistantBody, replyText);
+          } else if (event.type === 'error') {
+            throw new Error(event.message);
+          }
+        }
+      }
+    }
+    if (finished) {
+      state.vault.messages.push({ role: 'assistant', content: replyText });
+      renderVaultMessages();
+      els.vaultMessages.scrollTop = els.vaultMessages.scrollHeight;
+    } else {
+      assistantItem.remove();
+    }
+  } catch (error) {
+    assistantItem.remove();
+    if (error?.name === 'AbortError') {
+      // Locked or closed mid-reply.
+    } else if (error.status === 423 || error.code === 'locked') {
+      state.vault.streaming = false;
+      els.vaultSend.disabled = false;
+      els.vaultInput.disabled = false;
+      await refreshVaultModal();
+      return;
+    } else {
+      els.vaultChatError.textContent = String(error.message ?? error);
+      state.vault.messages = state.vault.messages.filter((item) => item !== userMessage);
+      renderVaultMessages();
+    }
+  } finally {
+    if (state.vault.controller === controller) state.vault.controller = null;
+    state.vault.streaming = false;
+    els.vaultSend.disabled = false;
+    els.vaultInput.disabled = false;
+    els.vaultInput.focus();
+  }
+}
+
+async function renderVaultSettings(message = '') {
+  const container = document.querySelector('#vault-settings');
+  if (!container) return;
+  let status = state.vault.status;
+  try {
+    status = await refreshVaultStatus();
+  } catch {
+    // Keep the previous status when the core is unreachable.
+  }
+  container.innerHTML = '';
+
+  const summary = document.createElement('div');
+  summary.className = 'vault-summary';
+  const stateText = document.createElement('span');
+  stateText.className = 'vault-state';
+  stateText.textContent = `Encrypted vault: ${vaultStatusLabel(status)}`;
+  const openButton = document.createElement('button');
+  openButton.type = 'button';
+  openButton.className = 'ghost';
+  openButton.textContent = 'Open private chat';
+  openButton.addEventListener('click', () => {
+    if (els.vaultModal.hidden) void openVaultModal();
+  });
+  summary.append(stateText, openButton);
+  container.append(summary);
+
+  const feedback = document.createElement('span');
+  feedback.className = 'personality-status';
+  feedback.textContent = message;
+  if (message) setTimeout(() => (feedback.textContent = ''), 4000);
+  container.append(feedback);
+
+  const errorLine = document.createElement('p');
+  errorLine.className = 'vault-error';
+  container.append(errorLine);
+
+  if (status?.externalApi) {
+    const label = document.createElement('label');
+    label.className = 'vault-check';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.dataset.path = 'vault.allowExternalApi';
+    checkbox.checked = Boolean(status.allowExternalApi);
+    label.append(
+      checkbox,
+      document.createTextNode(
+        ' Allow the external model API to receive private messages, notes and recent private replies (then Save settings)',
+      ),
+    );
+    container.append(label);
+  }
+
+  if (!status?.exists || !status.unlocked) {
+    const create = !status?.exists;
+    const form = document.createElement('form');
+    form.className = 'vault-form-inline';
+    const password = document.createElement('input');
+    password.type = 'password';
+    password.placeholder = create ? 'New password (8+ characters)' : 'Password';
+    password.minLength = 8;
+    password.maxLength = 256;
+    password.autocomplete = create ? 'new-password' : 'current-password';
+    password.required = true;
+    form.append(password);
+    let confirmInput = null;
+    if (create) {
+      confirmInput = document.createElement('input');
+      confirmInput.type = 'password';
+      confirmInput.placeholder = 'Repeat password';
+      confirmInput.minLength = 8;
+      confirmInput.maxLength = 256;
+      confirmInput.autocomplete = 'new-password';
+      confirmInput.required = true;
+      form.append(confirmInput);
+    }
+    const submit = document.createElement('button');
+    submit.type = 'submit';
+    submit.textContent = create ? 'Create vault' : 'Unlock';
+    form.append(submit);
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      errorLine.textContent = '';
+      try {
+        await submitVaultUnlock(password.value, confirmInput?.value ?? '', create);
+        await renderVaultSettings(create ? 'Vault created.' : 'Vault unlocked.');
+      } catch (error) {
+        errorLine.textContent = String(error.message ?? error);
+      }
+    });
+    container.append(form);
+  } else {
+    const noteForm = document.createElement('form');
+    noteForm.className = 'vault-form-inline';
+    const noteInput = document.createElement('input');
+    noteInput.type = 'text';
+    noteInput.maxLength = 1200;
+    noteInput.placeholder = 'Add a private note for Capri…';
+    const noteSave = document.createElement('button');
+    noteSave.type = 'submit';
+    noteSave.textContent = 'Save note';
+    noteForm.append(noteInput, noteSave);
+    noteForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const text = noteInput.value.trim();
+      if (!text) return;
+      errorLine.textContent = '';
+      try {
+        await vaultApi('/api/vault/notes', { method: 'POST', body: JSON.stringify({ text }) });
+        await renderVaultSettings('Note saved.');
+      } catch (error) {
+        errorLine.textContent = String(error.message ?? error);
+      }
+    });
+    container.append(noteForm);
+
+    const notesList = document.createElement('ul');
+    notesList.className = 'vault-notes';
+    container.append(notesList);
+    try {
+      const { notes } = await vaultApi('/api/vault/notes');
+      if (!notes.length) {
+        const empty = document.createElement('li');
+        empty.className = 'hint';
+        empty.textContent = 'No private notes yet.';
+        notesList.append(empty);
+      }
+      for (const note of notes) {
+        const li = document.createElement('li');
+        const text = document.createElement('span');
+        text.textContent = note.text;
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'ghost';
+        remove.textContent = 'Remove';
+        remove.addEventListener('click', async () => {
+          try {
+            await vaultApi(`/api/vault/notes/${encodeURIComponent(note.id)}`, {
+              method: 'DELETE',
+            });
+            await renderVaultSettings('Note removed.');
+          } catch (error) {
+            errorLine.textContent = String(error.message ?? error);
+          }
+        });
+        li.append(text, remove);
+        notesList.append(li);
+      }
+    } catch (error) {
+      errorLine.textContent = String(error.message ?? error);
+    }
+
+    const details = document.createElement('details');
+    details.className = 'vault-password-box';
+    const summaryEl = document.createElement('summary');
+    summaryEl.textContent = 'Change password';
+    details.append(summaryEl);
+    const pwForm = document.createElement('form');
+    pwForm.className = 'vault-form-inline';
+    const addInput = (placeholder, autocomplete) => {
+      const input = document.createElement('input');
+      input.type = 'password';
+      input.placeholder = placeholder;
+      input.minLength = 8;
+      input.maxLength = 256;
+      input.autocomplete = autocomplete;
+      input.required = true;
+      return input;
+    };
+    const current = addInput('Current password', 'current-password');
+    const next = addInput('New password (8+ chars)', 'new-password');
+    const nextConfirm = addInput('Repeat new password', 'new-password');
+    const changeButton = document.createElement('button');
+    changeButton.type = 'submit';
+    changeButton.textContent = 'Change password';
+    pwForm.append(current, next, nextConfirm, changeButton);
+    pwForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      errorLine.textContent = '';
+      if (next.value !== nextConfirm.value) {
+        errorLine.textContent = 'The new passwords do not match.';
+        return;
+      }
+      try {
+        state.vault.status = await vaultApi('/api/vault/password', {
+          method: 'POST',
+          body: JSON.stringify({ current: current.value, next: next.value }),
+        });
+        state.vault.messages = [];
+        updateVaultUi();
+        await renderVaultSettings('Password changed. Private chat history was cleared.');
+      } catch (error) {
+        errorLine.textContent = String(error.message ?? error);
+      }
+    });
+    details.append(pwForm);
+    container.append(details);
+
+    const lockRow = document.createElement('div');
+    lockRow.className = 'vault-lock-row';
+    const lockNow = document.createElement('button');
+    lockNow.type = 'button';
+    lockNow.className = 'ghost';
+    lockNow.textContent = 'Lock now';
+    lockNow.addEventListener('click', async () => {
+      await lockVault();
+    });
+    const hint = document.createElement('span');
+    hint.className = 'hint';
+    hint.textContent = `Auto-locks after ${status.autoLockMinutes ?? 5} min idle or when panels close.`;
+    lockRow.append(lockNow, hint);
+    container.append(lockRow);
+  }
+}
+
 // ---- settings ----
 function addSettingsSection(title) {
   const section = document.createElement('div');
@@ -1441,6 +1948,13 @@ function renderSettings() {
     'Toggles apply immediately after saving. The shell tool runs local commands on this machine; file tools need at least one allowed folder; browse tools need Blood Browser installed.';
   toolsSection.append(toolsHint);
 
+  const vaultSection = addSettingsSection('Private memory');
+  const vaultWrap = document.createElement('div');
+  vaultWrap.id = 'vault-settings';
+  vaultWrap.className = 'vault-settings';
+  vaultSection.append(vaultWrap);
+  renderVaultSettings();
+
   const rows = [
     ['LLM API key', c.llm.hasApiKey ? 'configured' : 'none'],
     ['STT API key', c.stt.hasApiKey ? 'configured' : 'none'],
@@ -1595,6 +2109,7 @@ function openPanel(panel) {
     renderSettings();
     loadServices().then(renderSettings);
   }
+  maybeLockOnPanelsClosed();
 }
 
 async function init() {
@@ -1606,6 +2121,7 @@ async function init() {
   state.config = await (await api('/api/config')).json();
   els.toggleTts.classList.toggle('active', state.ttsOn);
   await loadServices();
+  await refreshVaultStatus().catch(() => {});
   renderSettings();
   await loadCharacter();
   refreshHealth();
@@ -1672,7 +2188,62 @@ async function init() {
     resetMood();
   });
   els.toggleMemory.addEventListener('click', () => openPanel(els.memoryPanel));
+  els.toggleVault.addEventListener('click', () => {
+    if (els.vaultModal.hidden) void openVaultModal();
+    else closeVaultModal();
+  });
   els.toggleSettings.addEventListener('click', () => openPanel(els.settingsPanel));
+  els.vaultClose.addEventListener('click', () => closeVaultModal());
+  els.vaultModal.addEventListener('click', (event) => {
+    if (event.target === els.vaultModal) closeVaultModal();
+  });
+  els.vaultUnlockForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const create = !state.vault.status?.exists;
+    try {
+      els.vaultError.textContent = '';
+      await submitVaultUnlock(els.vaultPassword.value, els.vaultPasswordConfirm.value, create);
+      await refreshVaultModal();
+      els.vaultInput.focus();
+    } catch (error) {
+      els.vaultError.textContent = String(error.message ?? error);
+    }
+  });
+  els.vaultChatForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void sendVaultMessage();
+  });
+  els.vaultInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      void sendVaultMessage();
+    }
+  });
+  els.vaultClear.addEventListener('click', async () => {
+    try {
+      const { messages } = await vaultApi('/api/vault/chat/reset', { method: 'POST' });
+      state.vault.messages = Array.isArray(messages) ? messages : [];
+      renderVaultMessages();
+    } catch (error) {
+      if (error.status === 423) await refreshVaultModal();
+      else els.vaultChatError.textContent = String(error.message ?? error);
+    }
+  });
+  els.vaultLockBtn.addEventListener('click', () => void lockVault());
+  setInterval(async () => {
+    if (els.vaultModal.hidden && els.settingsPanel.hidden) return;
+    if (!state.vault.status?.unlocked) return;
+    try {
+      const status = await refreshVaultStatus();
+      if (!status.unlocked) {
+        state.vault.messages = [];
+        if (!els.vaultModal.hidden) renderVaultLockView(status);
+        renderVaultSettings();
+      }
+    } catch {
+      // Core unreachable; try again on the next tick.
+    }
+  }, 20000);
   els.personalitySave.addEventListener('click', savePersonality);
   els.personalityReset.addEventListener('click', resetPersonality);
   els.settingsSave.addEventListener('click', saveSettings);
@@ -1725,9 +2296,11 @@ async function init() {
   window.addEventListener('keydown', (event) => {
     unlockAudio();
     if (event.key === 'Escape') {
+      if (!els.vaultModal.hidden) closeVaultModal();
       for (const panel of [els.memoryPanel, els.settingsPanel]) panel.hidden = true;
       els.toggleMemory.classList.remove('active');
       els.toggleSettings.classList.remove('active');
+      maybeLockOnPanelsClosed();
     }
   });
   els.input.focus();

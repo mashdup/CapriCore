@@ -84,6 +84,12 @@ export function loadConfig({ configPath } = {}) {
     cookieJar: true,
     ...(merged.browser ?? {}),
   };
+  merged.vault = { autoLockMinutes: 5, allowExternalApi: false, ...(merged.vault ?? {}) };
+  const vaultMinutes = Number(merged.vault.autoLockMinutes);
+  merged.vault.autoLockMinutes = Number.isFinite(vaultMinutes)
+    ? Math.min(60, Math.max(1, Math.round(vaultMinutes)))
+    : 5;
+  merged.vault.allowExternalApi = merged.vault.allowExternalApi === true;
   if (!Array.isArray(merged.shell.allowedCommands))
     merged.shell.allowedCommands = String(merged.shell.allowedCommands ?? '')
       .split(/[\n,]/)
@@ -157,6 +163,10 @@ export function publicConfig(config) {
       timeoutMs: config.browser?.timeoutMs ?? 30000,
       maxChars: config.browser?.maxChars ?? 6000,
       cookieJar: config.browser?.cookieJar !== false,
+    },
+    vault: {
+      autoLockMinutes: config.vault?.autoLockMinutes ?? 5,
+      allowExternalApi: config.vault?.allowExternalApi === true,
     },
     memory: {
       autoExtract: config.memory?.autoExtract !== false,
@@ -322,6 +332,16 @@ export function applyConfigPatch(config, patch) {
     }
     if (patch.browser.cookieJar !== undefined)
       set('browser', 'cookieJar', patch.browser.cookieJar !== false);
+  }
+  if (patch?.vault) {
+    if (patch.vault.autoLockMinutes !== undefined) {
+      const minutes = Number(patch.vault.autoLockMinutes);
+      if (!Number.isFinite(minutes) || minutes < 1 || minutes > 60)
+        throw invalid('Vault auto-lock must be 1–60 minutes.');
+      set('vault', 'autoLockMinutes', Math.round(minutes));
+    }
+    if (patch.vault.allowExternalApi !== undefined)
+      set('vault', 'allowExternalApi', patch.vault.allowExternalApi === true);
   }
   if (patch?.tools) {
     if (patch.tools.enabled !== undefined) {
