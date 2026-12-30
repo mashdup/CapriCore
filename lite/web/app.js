@@ -62,6 +62,7 @@ const state = {
   pendingAttachments: [],
   services: null,
   vault: { status: null, messages: [], streaming: false, controller: null },
+  initiativeSeq: 0,
 };
 
 const els = {
@@ -1156,6 +1157,58 @@ async function curateMemory() {
   }
 }
 
+// ---- initiative (voluntary comments) ----
+async function pollInitiative() {
+  try {
+    const data = await (
+      await api(`/api/initiative/announcement?since=${state.initiativeSeq}`)
+    ).json();
+    if (typeof data.seq !== 'number' || data.seq <= state.initiativeSeq) return;
+    state.initiativeSeq = data.seq;
+    const note = data.announcement;
+    if (!note || note.sessionId !== state.sessionId || state.busy) return;
+    clearWelcome();
+    const bubble = addBubble('assistant', note.text, {
+      time: note.createdAt,
+      messageId: note.messageId,
+    });
+    decorateBubble(bubble, {
+      role: 'assistant',
+      messageId: note.messageId,
+      text: note.text,
+      time: note.createdAt,
+      isLast: true,
+    });
+    updateLastAssistantActions();
+    if (note.mood) setMood(note.mood);
+    if (state.ttsOn && note.text) speak(note.text);
+    keepAtBottom();
+  } catch {
+    // Core offline; try again on the next poll.
+  }
+}
+
+async function refreshInitiativeStatus(text) {
+  const line = document.querySelector('#initiative-status');
+  if (!line) return;
+  if (text) {
+    line.textContent = text;
+    return;
+  }
+  try {
+    const status = await (await api('/api/initiative/status')).json();
+    const parts = [
+      status.enabled ? 'on' : 'off',
+      `status: ${status.reason}`,
+      `${status.countLastHour ?? 0}/${status.hourlyLimit ?? 10} this hour`,
+      status.quiet ? 'quiet hours' : 'not quiet',
+    ];
+    line.textContent = parts.join(' · ');
+  } catch {
+    line.textContent = '';
+  }
+}
+
 // ---- private memory vault ----
 async function vaultApi(path, options = {}) {
   const response = await fetch(`${API_BASE}${path}`, {
@@ -1948,6 +2001,117 @@ function renderSettings() {
     'Toggles apply immediately after saving. The shell tool runs local commands on this machine; file tools need at least one allowed folder; browse tools need Blood Browser installed.';
   toolsSection.append(toolsHint);
 
+  const avatarSection = addSettingsSection('Avatar interaction');
+  addCheckboxField(
+    avatarSection,
+    'React to taps on Capri (body-part streaks, reactions, break/apology)',
+    'avatar.interaction',
+    c.avatar?.interaction !== false,
+  );
+  addTextField(
+    avatarSection,
+    'Maximum pause between taps (seconds, 1–15)',
+    'avatar.tapGapSeconds',
+    c.avatar?.tapGapSeconds ?? 10,
+  );
+  const avatarHint = document.createElement('p');
+  avatarHint.className = 'hint';
+  avatarHint.textContent =
+    'Tap the same body part repeatedly: 5 taps gets her attention, 10 earns a warning, 15 asks for a break. Say “sorry” in chat to make up. Chat commands like “dance”, “do a pull-up”, “move left/right” or “come here” move her too.';
+  avatarSection.append(avatarHint);
+
+  const initiativeSection = addSettingsSection('Initiative');
+  addCheckboxField(
+    initiativeSection,
+    'Let Capri start occasional comments while you are idle',
+    'initiative.enabled',
+    c.initiative?.enabled === true,
+  );
+  addCheckboxField(
+    initiativeSection,
+    'Occasional spontaneous thoughts',
+    'initiative.spontaneous',
+    c.initiative?.spontaneous !== false,
+  );
+  addCheckboxField(
+    initiativeSection,
+    'Comment on a screenshot of the screen when taking a look',
+    'initiative.screenComments',
+    c.initiative?.screenComments !== false,
+  );
+  addTextField(
+    initiativeSection,
+    'Maximum comments per hour (1–120)',
+    'initiative.hourlyLimit',
+    c.initiative?.hourlyLimit ?? 10,
+  );
+  addTextField(
+    initiativeSection,
+    'Idle before commenting (seconds, 15–1800)',
+    'initiative.minIdleSeconds',
+    c.initiative?.minIdleSeconds ?? 60,
+  );
+  addCheckboxField(
+    initiativeSection,
+    'Quiet hours',
+    'initiative.quietHoursEnabled',
+    c.initiative?.quietHoursEnabled !== false,
+  );
+  addTextField(
+    initiativeSection,
+    'Quiet hours start (0–23)',
+    'initiative.quietStart',
+    c.initiative?.quietStart ?? 23,
+  );
+  addTextField(
+    initiativeSection,
+    'Quiet hours end (0–23)',
+    'initiative.quietEnd',
+    c.initiative?.quietEnd ?? 9,
+  );
+  addCheckboxField(
+    initiativeSection,
+    'Let Capri roam around the screen (she pauses while you interact)',
+    'initiative.roam',
+    c.initiative?.roam === true,
+  );
+  addTextField(
+    initiativeSection,
+    'Time between moves (seconds, 30–1800)',
+    'initiative.roamIntervalSeconds',
+    c.initiative?.roamIntervalSeconds ?? 120,
+  );
+  const initiativeTestRow = document.createElement('div');
+  initiativeTestRow.className = 'vault-lock-row';
+  const initiativeTest = document.createElement('button');
+  initiativeTest.type = 'button';
+  initiativeTest.className = 'ghost';
+  initiativeTest.textContent = 'Test comment now';
+  const initiativeStatus = document.createElement('span');
+  initiativeStatus.id = 'initiative-status';
+  initiativeStatus.className = 'hint';
+  initiativeTestRow.append(initiativeTest, initiativeStatus);
+  initiativeSection.append(initiativeTestRow);
+  initiativeTest.addEventListener('click', async () => {
+    initiativeTest.disabled = true;
+    await refreshInitiativeStatus('Thinking of something…');
+    try {
+      const result = await (
+        await api('/api/initiative/preview', { method: 'POST', body: JSON.stringify({}) })
+      ).json();
+      await refreshInitiativeStatus(
+        result.speak
+          ? `Example: “${result.text}”`
+          : `No comment right now (${result.reason ?? result.error ?? 'declined'}).`,
+      );
+    } catch (error) {
+      await refreshInitiativeStatus(String(error.message ?? error));
+    } finally {
+      initiativeTest.disabled = false;
+    }
+  });
+  refreshInitiativeStatus();
+
   const vaultSection = addSettingsSection('Private memory');
   const vaultWrap = document.createElement('div');
   vaultWrap.id = 'vault-settings';
@@ -2122,7 +2286,14 @@ async function init() {
   els.toggleTts.classList.toggle('active', state.ttsOn);
   await loadServices();
   await refreshVaultStatus().catch(() => {});
+  try {
+    const status = await (await api('/api/initiative/status')).json();
+    state.initiativeSeq = typeof status.seq === 'number' ? status.seq : 0;
+  } catch {
+    // Ignore; poll starts at 0.
+  }
   renderSettings();
+  setInterval(pollInitiative, 4000);
   await loadCharacter();
   refreshHealth();
   setInterval(refreshHealth, 15000);
@@ -2290,9 +2461,18 @@ async function init() {
       // Audio unavailable.
     }
   };
+  let lastActivityPing = 0;
+  const pingActivity = () => {
+    const now = Date.now();
+    if (now - lastActivityPing < 5000) return;
+    lastActivityPing = now;
+    fetch(`${API_BASE}/api/activity`, { method: 'POST', headers: authHeaders() }).catch(() => {});
+  };
   window.addEventListener('pointerdown', () => {
     unlockAudio();
+    pingActivity();
   });
+  window.addEventListener('keydown', pingActivity);
   window.addEventListener('keydown', (event) => {
     unlockAudio();
     if (event.key === 'Escape') {

@@ -66,6 +66,22 @@
     "autoLockMinutes": 5,
     "allowExternalApi": false
   },
+  "avatar": {
+    "interaction": true,
+    "tapGapSeconds": 10
+  },
+  "initiative": {
+    "enabled": false,
+    "hourlyLimit": 10,
+    "minIdleSeconds": 60,
+    "spontaneous": true,
+    "screenComments": true,
+    "quietHoursEnabled": true,
+    "quietStart": 23,
+    "quietEnd": 9,
+    "roam": false,
+    "roamIntervalSeconds": 120
+  },
   "character": {
     "id": "capri",
     "name": "Capri"

@@ -110,3 +110,49 @@ test('applyConfigPatch toggles sessions.autoTitle', () => {
   applyConfigPatch(config, { sessions: { autoTitle: true } });
   assert.equal(config.sessions.autoTitle, true);
 });
+
+test('applyConfigPatch validates avatar and initiative settings', () => {
+  const config = {
+    ...baseConfig(),
+    avatar: { interaction: true, tapGapSeconds: 10 },
+    initiative: {
+      enabled: false,
+      hourlyLimit: 10,
+      minIdleSeconds: 60,
+      spontaneous: true,
+      screenComments: true,
+      quietHoursEnabled: true,
+      quietStart: 23,
+      quietEnd: 9,
+      roam: false,
+      roamIntervalSeconds: 120,
+    },
+  };
+  const applied = applyConfigPatch(config, {
+    avatar: { interaction: false, tapGapSeconds: '7' },
+    initiative: {
+      enabled: true,
+      hourlyLimit: '20',
+      quietStart: '22',
+      roam: true,
+      roamIntervalSeconds: '90',
+      screenComments: false,
+    },
+  });
+  assert.equal(config.avatar.interaction, false);
+  assert.equal(config.avatar.tapGapSeconds, 7);
+  assert.equal(config.initiative.enabled, true);
+  assert.equal(config.initiative.hourlyLimit, 20);
+  assert.equal(config.initiative.quietStart, 22);
+  assert.equal(config.initiative.roam, true);
+  assert.equal(config.initiative.roamIntervalSeconds, 90);
+  assert.equal(config.initiative.screenComments, false);
+  assert.equal(applied.initiative.enabled, true);
+
+  assert.throws(() => applyConfigPatch(config, { avatar: { tapGapSeconds: 0 } }), /1–15 seconds/);
+  assert.throws(() => applyConfigPatch(config, { initiative: { hourlyLimit: 0 } }), /1–120/);
+  assert.throws(
+    () => applyConfigPatch(config, { initiative: { roamIntervalSeconds: 5 } }),
+    /30–1800 seconds/,
+  );
+});

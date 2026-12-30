@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Desktop-character window: draggable, transparent, reacts to the conversation.
+// Desktop-character window: draggable, transparent, reacts to taps, commands, chats and initiative.
 import { applyEffectsClass, scheduleGlitches, spawnLightning, triggerGlitch } from './fx.js';
 
 const API_BASE = window.__CAPRI_API ?? '';
@@ -29,12 +29,13 @@ const wrap = document.getElementById('pet-wrap');
 const sprite = document.getElementById('pet');
 const chatButton = document.getElementById('chat-btn');
 const thinkingEl = document.getElementById('pet-thinking');
+const speechEl = document.getElementById('pet-speech');
 const menu = document.getElementById('pet-menu');
 const pinMark = document.getElementById('pin-mark');
 
-function invoke(command) {
+function invoke(command, args) {
   try {
-    return window.__TAURI__?.core?.invoke?.(command) ?? Promise.resolve();
+    return window.__TAURI__?.core?.invoke?.(command, args) ?? Promise.resolve();
   } catch {
     return Promise.resolve();
   }
@@ -57,11 +58,18 @@ const remote = { mood: null, speaking: false, thinking: false };
 let localMood = null;
 let pose = null;
 let sleeping = false;
+let avatarBroken = false;
+let avatarCommandId = 0;
+let initiativeSeq = 0;
+let lastInitiativeShownAt = 0;
+let roamConfig = { enabled: false, intervalSeconds: 120 };
+let nextRoamAt = 0;
 
 let localMoodTimer;
 let idleTimer;
 let poseTimer;
 let sleepTimer;
+let speechTimer;
 
 function bump() {
   wrap.classList.remove('reacting');
@@ -73,6 +81,29 @@ function remoteActive() {
   return Boolean(remote.mood || remote.speaking || remote.thinking);
 }
 
+function showSpeech(text, ms = 6000) {
+  if (!text) return;
+  speechEl.textContent = String(text).slice(0, 240);
+  speechEl.hidden = false;
+  clearTimeout(speechTimer);
+  speechTimer = setTimeout(() => {
+    speechEl.hidden = true;
+  }, ms);
+}
+
+function spawnSpark(clientX, clientY, tone) {
+  const rect = wrap.getBoundingClientRect();
+  const spark = document.createElement('span');
+  spark.className = 'pet-spark';
+  if (['affectionate', 'boundary', 'curious', 'neutral'].includes(tone)) {
+    spark.dataset.tone = tone;
+  }
+  spark.style.left = `${clientX - rect.left}px`;
+  spark.style.top = `${clientY - rect.top}px`;
+  spark.addEventListener('animationend', () => spark.remove(), { once: true });
+  wrap.append(spark);
+}
+
 function render() {
   wrap.classList.toggle('speaking', remote.speaking);
   wrap.classList.toggle('thinking', remote.thinking);
@@ -80,12 +111,15 @@ function render() {
 
   let file;
   let mood;
-  if (remote.mood) {
-    file = MOOD_SPRITE[remote.mood] || NEUTRAL_SPRITE;
-    mood = remote.mood;
-  } else if (localMood) {
+  if (localMood) {
     file = MOOD_SPRITE[localMood] || NEUTRAL_SPRITE;
     mood = localMood;
+  } else if (remote.mood) {
+    file = MOOD_SPRITE[remote.mood] || NEUTRAL_SPRITE;
+    mood = remote.mood;
+  } else if (avatarBroken) {
+    file = MOOD_SPRITE.sad;
+    mood = 'sad';
   } else if (pose) {
     file = pose.file;
     mood = pose.mood;
@@ -110,7 +144,7 @@ function clearIdle() {
 }
 
 function maybeIdlePose() {
-  if (remoteActive() || localMood || pose || sleeping) {
+  if (remoteActive() || localMood || pose || sleeping || avatarBroken) {
     idleTimer = setTimeout(maybeIdlePose, 8000);
     return;
   }
@@ -128,7 +162,7 @@ function maybeIdlePose() {
 }
 
 function maybeSleep() {
-  if (remoteActive() || localMood) {
+  if (remoteActive() || localMood || avatarBroken) {
     sleepTimer = setTimeout(maybeSleep, 8000);
     return;
   }
@@ -211,19 +245,13 @@ function stopAura() {
   auraTimer = null;
 }
 
-function tap() {
-  if (remoteActive()) return;
-  wake();
-  localMood = TAP_MOODS[Math.floor(Math.random() * TAP_MOODS.length)];
-  bump();
-  render();
-  triggerGlitch({ strength: 0.6 });
-  spawnPetBolt();
-  clearTimeout(localMoodTimer);
-  localMoodTimer = setTimeout(() => {
-    localMood = null;
-    render();
-  }, 4000);
+// Maps a click within the sprite image to a body part (rough full-body landmarks).
+function bodyPartAt(u, v) {
+  if (v < 0.36 && u >= 0.24 && u <= 0.78) return 'head';
+  if (v >= 0.36 && v < 0.5 && u >= 0.4 && u <= 0.62) return 'chest';
+  if (v >= 0.5 && v < 0.63 && u >= 0.4 && u <= 0.62) return 'pelvis';
+  if (v < 0.63) return 'arm';
+  return 'leg';
 }
 
 // ---- conversation state sync ----
@@ -237,6 +265,101 @@ async function fetchToken() {
   } catch {
     // Core not ready yet; polling will retry.
   }
+}
+
+async function reportTap(part, clientX, clientY) {
+  if (remote.speaking || remote.thinking) return;
+  wake();
+  nextRoamAt = Date.now() + 60000;
+  spawnSpark(clientX, clientY);
+  bump();
+  triggerGlitch({ strength: 0.6 });
+  let reaction = null;
+  try {
+    if (!token) await fetchToken();
+    if (token) {
+      const response = await fetch(`${API_BASE}/api/avatar/tap`, {
+        method: 'POST',
+        headers: { 'x-capri-token': token, 'content-type': 'application/json' },
+        body: JSON.stringify({ part }),
+      });
+      if (response.ok) reaction = await response.json();
+    }
+  } catch {
+    // Offline or tap rejected; still react locally.
+  }
+  if (reaction?.line) showSpeech(reaction.line, reaction.broken ? 8000 : 6000);
+  if (reaction?.spark !== false) {
+    spawnPetBolt(reaction?.tone === 'boundary' ? '#ff7894' : undefined);
+  }
+  if (reaction?.broken) {
+    avatarBroken = true;
+    sleeping = false;
+    pose = null;
+  }
+  localMood = reaction?.mood || TAP_MOODS[Math.floor(Math.random() * TAP_MOODS.length)];
+  render();
+  clearTimeout(localMoodTimer);
+  localMoodTimer = setTimeout(() => {
+    localMood = null;
+    render();
+  }, 4500);
+}
+
+function runAvatarCommand(command) {
+  if (!command || command.action === undefined) return;
+  if (command.action === 'pose') {
+    const file = POSE_SPRITE[command.pose] || POSE_SPRITE.dance;
+    const mood =
+      command.pose === 'sleep' ? 'sleepy' : command.pose === 'pullup' ? 'excited' : 'playful';
+    clearIdle();
+    sleeping = false;
+    localMood = null;
+    clearTimeout(localMoodTimer);
+    pose = { file, mood };
+    bump();
+    triggerGlitch();
+    render();
+    clearTimeout(poseTimer);
+    poseTimer = setTimeout(() => {
+      if (pose && !remoteActive()) {
+        pose = null;
+        render();
+      }
+      scheduleIdle();
+    }, 7000);
+  } else if (command.action === 'move') {
+    invoke('pet_move', { direction: command.direction });
+    bump();
+  }
+}
+
+function refreshRoamKey(state) {
+  const enabled = Boolean(state.roam?.enabled);
+  const interval = Number(state.roam?.intervalSeconds) || 120;
+  if (enabled && !roamConfig.enabled) nextRoamAt = Date.now() + interval * 1000 * 0.6;
+  if (!enabled) nextRoamAt = 0;
+  roamConfig = { enabled, intervalSeconds: interval };
+}
+
+function roamTick() {
+  if (!roamConfig.enabled) return;
+  const now = Date.now();
+  const interval = Math.max(30, Number(roamConfig.intervalSeconds) || 120) * 1000;
+  if (!nextRoamAt) {
+    nextRoamAt = now + interval;
+    return;
+  }
+  if (now < nextRoamAt) return;
+  if (remoteActive() || avatarBroken || sleeping || pointerDown || !menu.hidden) {
+    nextRoamAt = now + 15000;
+    return;
+  }
+  const directions = ['left', 'right', 'right', 'left', 'up', 'down', 'center'];
+  const direction = directions[Math.floor(Math.random() * directions.length)];
+  invoke('pet_move', { direction, step: 140 + Math.floor(Math.random() * 200) });
+  bump();
+  nextRoamAt = now + interval * (0.8 + Math.random() * 0.4);
 }
 
 async function pollState() {
@@ -254,15 +377,49 @@ async function pollState() {
     }
     if (!response.ok) return;
     const state = await response.json();
-    const key = `${state.mood || ''}:${state.speaking ? 1 : 0}:${state.thinking ? 1 : 0}`;
+    const broken = Boolean(state.avatar?.broken);
+    const command = state.avatarCommand ?? null;
+    const commandId = command?.id ?? 0;
+    const initiative = state.initiative ?? null;
+    const intSeq = initiative?.seq ?? 0;
+    const roamKey = `${state.roam?.enabled ? 1 : 0}:${state.roam?.intervalSeconds ?? 120}`;
+    const key = `${state.mood || ''}:${state.speaking ? 1 : 0}:${state.thinking ? 1 : 0}:${broken ? 1 : 0}:${commandId}:${intSeq}:${roamKey}`;
     if (key === lastRemoteKey) return;
     lastRemoteKey = key;
+
     const wasActive = remoteActive();
     const previousMood = remote.mood;
     const previousSpeaking = remote.speaking;
     remote.mood = state.mood || null;
     remote.speaking = Boolean(state.speaking);
     remote.thinking = Boolean(state.thinking);
+    avatarBroken = broken;
+    refreshRoamKey(state);
+
+    if (command && commandId && commandId !== avatarCommandId) {
+      avatarCommandId = commandId;
+      runAvatarCommand(command);
+    }
+    if (initiative && intSeq && intSeq !== initiativeSeq) {
+      const first = initiativeSeq === 0;
+      initiativeSeq = intSeq;
+      if (!first && Date.now() - Number(initiative.createdAt ?? 0) < 20000) {
+        lastInitiativeShownAt = Date.now();
+        showSpeech(initiative.text, 9000);
+        triggerGlitch();
+        if (['happy', 'playful', 'excited', 'laughing', 'surprised'].includes(initiative.mood)) {
+          spawnPetBolt();
+        }
+        if (initiative.mood) {
+          localMood = initiative.mood;
+          clearTimeout(localMoodTimer);
+          localMoodTimer = setTimeout(() => {
+            localMood = null;
+            render();
+          }, 8000);
+        }
+      }
+    }
     if (remote.speaking !== previousSpeaking) {
       if (remote.speaking) startAura();
       else stopAura();
@@ -288,6 +445,7 @@ async function pollState() {
     } else {
       render();
     }
+    if (avatarBroken && wasActive && !remoteActive()) clearIdle();
   } catch {
     // Ignore transient errors.
   }
@@ -337,7 +495,7 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') hideMenu();
 });
 
-// Drag starts only after a small movement, so a plain click still reacts.
+// Drag starts only after a small movement, so a plain click still counts as a tap.
 let pointerDown = false;
 let moved = false;
 let startX = 0;
@@ -357,12 +515,22 @@ window.addEventListener('pointermove', (event) => {
   if (Math.hypot(event.clientX - startX, event.clientY - startY) > 5) {
     moved = true;
     pointerDown = false;
+    nextRoamAt = Date.now() + 60000;
     invoke('start_drag');
   }
 });
 
-window.addEventListener('pointerup', () => {
-  if (pointerDown && !moved) tap();
+window.addEventListener('pointerup', (event) => {
+  if (pointerDown && !moved) {
+    const rect = sprite.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      const u = (event.clientX - rect.left) / rect.width;
+      const v = (event.clientY - rect.top) / rect.height;
+      const inside = u >= 0 && u <= 1 && v >= 0 && v <= 1;
+      const part = inside ? bodyPartAt(u, v) : 'body';
+      void reportTap(part, event.clientX, event.clientY);
+    }
+  }
   pointerDown = false;
 });
 
@@ -380,5 +548,6 @@ preload();
 applyEffectsClass();
 scheduleGlitches();
 scheduleIdle();
+setInterval(roamTick, 5000);
 fetchToken().then(pollState);
 setInterval(pollState, 600);

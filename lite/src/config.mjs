@@ -7,6 +7,11 @@ export const LITE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url
 
 const trimSlash = (value) => String(value ?? '').replace(/\/+$/, '');
 
+function clampInt(value, min, max, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
+}
+
 function readJson(file) {
   try {
     return JSON.parse(readFileSync(file, 'utf8'));
@@ -85,11 +90,39 @@ export function loadConfig({ configPath } = {}) {
     ...(merged.browser ?? {}),
   };
   merged.vault = { autoLockMinutes: 5, allowExternalApi: false, ...(merged.vault ?? {}) };
-  const vaultMinutes = Number(merged.vault.autoLockMinutes);
-  merged.vault.autoLockMinutes = Number.isFinite(vaultMinutes)
-    ? Math.min(60, Math.max(1, Math.round(vaultMinutes)))
-    : 5;
+  merged.vault.autoLockMinutes = clampInt(merged.vault.autoLockMinutes, 1, 60, 5);
   merged.vault.allowExternalApi = merged.vault.allowExternalApi === true;
+  merged.avatar = { interaction: true, tapGapSeconds: 10, ...(merged.avatar ?? {}) };
+  merged.avatar.interaction = merged.avatar.interaction !== false;
+  merged.avatar.tapGapSeconds = clampInt(merged.avatar.tapGapSeconds, 1, 15, 10);
+  merged.initiative = {
+    enabled: false,
+    hourlyLimit: 10,
+    minIdleSeconds: 60,
+    spontaneous: true,
+    screenComments: true,
+    quietHoursEnabled: true,
+    quietStart: 23,
+    quietEnd: 9,
+    roam: false,
+    roamIntervalSeconds: 120,
+    ...(merged.initiative ?? {}),
+  };
+  merged.initiative.enabled = merged.initiative.enabled === true;
+  merged.initiative.spontaneous = merged.initiative.spontaneous !== false;
+  merged.initiative.screenComments = merged.initiative.screenComments !== false;
+  merged.initiative.quietHoursEnabled = merged.initiative.quietHoursEnabled !== false;
+  merged.initiative.roam = merged.initiative.roam === true;
+  merged.initiative.hourlyLimit = clampInt(merged.initiative.hourlyLimit, 1, 120, 10);
+  merged.initiative.minIdleSeconds = clampInt(merged.initiative.minIdleSeconds, 15, 1800, 60);
+  merged.initiative.quietStart = clampInt(merged.initiative.quietStart, 0, 23, 23);
+  merged.initiative.quietEnd = clampInt(merged.initiative.quietEnd, 0, 23, 9);
+  merged.initiative.roamIntervalSeconds = clampInt(
+    merged.initiative.roamIntervalSeconds,
+    30,
+    1800,
+    120,
+  );
   if (!Array.isArray(merged.shell.allowedCommands))
     merged.shell.allowedCommands = String(merged.shell.allowedCommands ?? '')
       .split(/[\n,]/)
@@ -167,6 +200,22 @@ export function publicConfig(config) {
     vault: {
       autoLockMinutes: config.vault?.autoLockMinutes ?? 5,
       allowExternalApi: config.vault?.allowExternalApi === true,
+    },
+    avatar: {
+      interaction: config.avatar?.interaction !== false,
+      tapGapSeconds: config.avatar?.tapGapSeconds ?? 10,
+    },
+    initiative: {
+      enabled: config.initiative?.enabled === true,
+      hourlyLimit: config.initiative?.hourlyLimit ?? 10,
+      minIdleSeconds: config.initiative?.minIdleSeconds ?? 60,
+      spontaneous: config.initiative?.spontaneous !== false,
+      screenComments: config.initiative?.screenComments !== false,
+      quietHoursEnabled: config.initiative?.quietHoursEnabled !== false,
+      quietStart: config.initiative?.quietStart ?? 23,
+      quietEnd: config.initiative?.quietEnd ?? 9,
+      roam: config.initiative?.roam === true,
+      roamIntervalSeconds: config.initiative?.roamIntervalSeconds ?? 120,
     },
     memory: {
       autoExtract: config.memory?.autoExtract !== false,
@@ -342,6 +391,35 @@ export function applyConfigPatch(config, patch) {
     }
     if (patch.vault.allowExternalApi !== undefined)
       set('vault', 'allowExternalApi', patch.vault.allowExternalApi === true);
+  }
+  if (patch?.avatar) {
+    if (patch.avatar.interaction !== undefined)
+      set('avatar', 'interaction', patch.avatar.interaction !== false);
+    if (patch.avatar.tapGapSeconds !== undefined) {
+      const seconds = Number(patch.avatar.tapGapSeconds);
+      if (!Number.isFinite(seconds) || seconds < 1 || seconds > 15)
+        throw invalid('Avatar tap gap must be 1–15 seconds.');
+      set('avatar', 'tapGapSeconds', Math.round(seconds));
+    }
+  }
+  if (patch?.initiative) {
+    for (const flag of ['enabled', 'spontaneous', 'screenComments', 'quietHoursEnabled', 'roam']) {
+      if (patch.initiative[flag] !== undefined)
+        set('initiative', flag, patch.initiative[flag] === true);
+    }
+    const ranges = {
+      hourlyLimit: [1, 120, 'Initiative hourly limit must be 1–120.'],
+      minIdleSeconds: [15, 1800, 'Initiative idle time must be 15–1800 seconds.'],
+      quietStart: [0, 23, 'Quiet start hour must be 0–23.'],
+      quietEnd: [0, 23, 'Quiet end hour must be 0–23.'],
+      roamIntervalSeconds: [30, 1800, 'Roam interval must be 30–1800 seconds.'],
+    };
+    for (const [key, [min, max, message]] of Object.entries(ranges)) {
+      if (patch.initiative[key] === undefined) continue;
+      const value = Number(patch.initiative[key]);
+      if (!Number.isFinite(value) || value < min || value > max) throw invalid(message);
+      set('initiative', key, Math.round(value));
+    }
   }
   if (patch?.tools) {
     if (patch.tools.enabled !== undefined) {

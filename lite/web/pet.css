@@ -353,3 +353,65 @@ html.glitching .pet-sprite {
     animation: petsway 6.5s ease-in-out infinite;
   }
 }
+
+/* ---------------- avatar interaction + initiative ---------------- */
+.pet-speech {
+  position: absolute;
+  top: 2%;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 92%;
+  padding: 6px 9px;
+  z-index: 4;
+  font-size: 11px;
+  line-height: 1.35;
+  color: #e1f3f1;
+  text-align: center;
+  background: rgba(142, 245, 237, 0.65);
+  clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.pet-speech::before {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  z-index: -1;
+  background: rgba(8, 18, 24, 0.95);
+  clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+}
+.pet-speech[hidden] {
+  display: none;
+}
+.pet-spark {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  margin: -17px 0 0 -17px;
+  pointer-events: none;
+  z-index: 5;
+  background: radial-gradient(circle, rgba(142, 245, 237, 0.95), rgba(142, 245, 237, 0) 70%);
+  clip-path: polygon(50% 0%, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0% 50%, 39% 39%);
+  animation: petspark 0.55s ease-out forwards;
+}
+.pet-spark[data-tone='boundary'] {
+  background: radial-gradient(circle, rgba(255, 84, 154, 0.95), rgba(255, 84, 154, 0) 70%);
+}
+.pet-spark[data-tone='curious'] {
+  background: radial-gradient(circle, rgba(245, 233, 85, 0.95), rgba(245, 233, 85, 0) 70%);
+}
+@keyframes petspark {
+  0% {
+    opacity: 1;
+    transform: scale(0.4) rotate(0deg);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.7) rotate(40deg);
+  }
+}
+.pet-wrap[data-mood='sad'] .pet-sprite {
+  filter: brightness(0.86) saturate(0.85) drop-shadow(0 8px 12px rgba(0, 0, 0, 0.6));
+}

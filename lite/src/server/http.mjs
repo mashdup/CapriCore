@@ -11,6 +11,8 @@ import { chat as chatCompletion } from '../providers/llm.mjs';
 import { importWorkspaceFacts } from '../store/workspace-import.mjs';
 import { TOOLS, isToolAvailable } from '../agent/tools.mjs';
 import { PrivateMemory } from '../vault.mjs';
+import { AvatarInteraction, parseAvatarCommand } from '../avatar.mjs';
+import { InitiativeService } from '../initiative.mjs';
 import { PERSONALITY_PROMPT_HEADER } from '../character/personality.mjs';
 import { communicationInstruction } from '../character/communication.mjs';
 
@@ -177,7 +179,14 @@ async function probe(url, headers = {}) {
   }
 }
 
-export function createApp({ config, store, agent, token, vault: injectedVault }) {
+export function createApp({
+  config,
+  store,
+  agent,
+  token,
+  vault: injectedVault,
+  initiative: injectedInitiative,
+}) {
   if (!token || typeof token !== 'string') throw new Error('An access token is required.');
   const port = config.server?.port;
   const allowedOrigins = new Set([
@@ -229,6 +238,29 @@ export function createApp({ config, store, agent, token, vault: injectedVault })
     if (error?.code === 'vault') return 400;
     return fallback;
   };
+
+  const avatar = new AvatarInteraction({ config });
+  let activeChats = 0;
+  let activeSessionId = 'default';
+  const initiative =
+    injectedInitiative ??
+    new InitiativeService({
+      config,
+      store,
+      agent,
+      deliver: ({ text, mood }) => {
+        const message = store.addMessage(activeSessionId, 'assistant', text);
+        characterState.mood = mood || null;
+        characterState.updatedAt = Date.now();
+        return message;
+      },
+      activeSession: () => activeSessionId,
+      isBusy: () =>
+        activeChats > 0 ||
+        Boolean(characterState.thinking) ||
+        Boolean(characterState.speaking) ||
+        avatar.broken,
+    });
 
   async function providerStatus() {
     const [llm, stt, tts] = await Promise.all([
@@ -367,6 +399,7 @@ export function createApp({ config, store, agent, token, vault: injectedVault })
           vault.idleMs = applied.vault.autoLockMinutes * 60_000;
           if (vault.snapshot().unlocked) vault.touch();
         }
+        if (applied.avatar || applied.initiative) initiative.reload();
         return sendJson(res, 200, {
           ...publicConfig(config),
           toolsCatalog: buildToolsCatalog(config),
@@ -375,7 +408,16 @@ export function createApp({ config, store, agent, token, vault: injectedVault })
 
       // ---- character: personality + communication style ----
       if (req.method === 'GET' && pathname === '/api/character/state') {
-        return sendJson(res, 200, characterState);
+        return sendJson(res, 200, {
+          ...characterState,
+          avatar: avatar.snapshot(),
+          avatarCommand: characterState.avatarCommand ?? null,
+          initiative: initiative.latest(),
+          roam: {
+            enabled: config.initiative?.roam === true,
+            intervalSeconds: config.initiative?.roamIntervalSeconds ?? 120,
+          },
+        });
       }
       if (req.method === 'PUT' && pathname === '/api/character/state') {
         const body = await readJson(req);
@@ -385,8 +427,34 @@ export function createApp({ config, store, agent, token, vault: injectedVault })
         }
         if (body.speaking !== undefined) characterState.speaking = Boolean(body.speaking);
         if (body.thinking !== undefined) characterState.thinking = Boolean(body.thinking);
+        if (body.speaking || body.thinking) initiative.activity();
         characterState.updatedAt = Date.now();
         return sendJson(res, 200, characterState);
+      }
+
+      // ---- avatar interaction + initiative ----
+      if (req.method === 'POST' && pathname === '/api/activity') {
+        initiative.activity();
+        return sendJson(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && pathname === '/api/avatar/tap') {
+        const body = await readJson(req);
+        initiative.activity();
+        return sendJson(res, 200, avatar.tap(String(body.part ?? 'body')));
+      }
+      if (req.method === 'GET' && pathname === '/api/initiative/status') {
+        return sendJson(res, 200, { seq: initiative.seq, ...initiative.status() });
+      }
+      if (req.method === 'GET' && pathname === '/api/initiative/announcement') {
+        const since = Number(url.searchParams.get('since')) || 0;
+        const latest = initiative.latest();
+        return sendJson(res, 200, {
+          seq: initiative.seq,
+          announcement: latest && latest.seq > since ? latest : null,
+        });
+      }
+      if (req.method === 'POST' && pathname === '/api/initiative/preview') {
+        return sendJson(res, 200, await initiative.preview());
       }
       if (req.method === 'GET' && pathname === '/api/character') {
         return sendJson(res, 200, agent.characterInfo());
@@ -412,22 +480,71 @@ export function createApp({ config, store, agent, token, vault: injectedVault })
         const attachments = sanitizeAttachments(body.attachments);
         if (!text.trim() && !regenerate && !attachments.length)
           return sendJson(res, 400, { error: 'text is required' });
+        initiative.activity();
+        activeSessionId = sessionId;
+
+        // Avatar break/apology and simple pet commands are answered locally (no model).
+        if (!regenerate && text.trim()) {
+          const boundary = avatar.shouldIntercept(text) ? avatar.handleChat(text) : null;
+          const command = boundary || avatar.broken ? null : parseAvatarCommand(text);
+          if (boundary || command) {
+            const replyText = boundary ? boundary.line : command.response;
+            const mood = boundary ? boundary.mood : command.mood;
+            const userMessage = store.addMessage(sessionId, 'user', text, attachments);
+            const assistantMessage = store.addMessage(sessionId, 'assistant', replyText);
+            if (command) {
+              const commandId = (characterState.commandSeq ?? 0) + 1;
+              characterState.commandSeq = commandId;
+              characterState.avatarCommand = {
+                id: commandId,
+                action: command.action,
+                ...(command.pose ? { pose: command.pose } : {}),
+                ...(command.direction ? { direction: command.direction } : {}),
+              };
+            }
+            characterState.mood = mood;
+            characterState.updatedAt = Date.now();
+            if (body.stream === false) {
+              return sendJson(res, 200, { text: replyText, mood, message: assistantMessage });
+            }
+            res.writeHead(200, {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-cache, no-transform',
+              connection: 'keep-alive',
+              'x-accel-buffering': 'no',
+            });
+            for (const event of [
+              { type: 'user', message: userMessage },
+              { type: 'delta', text: replyText },
+              { type: 'done', message: assistantMessage, mood },
+            ])
+              res.write(`data: ${JSON.stringify(event)}\n\n`);
+            res.write('data: [DONE]\n\n');
+            res.end();
+            return;
+          }
+        }
 
         if (body.stream === false) {
           const events = [];
-          const result = await agent.runTurn({
-            sessionId,
-            text,
-            emit: (e) => events.push(e),
-            appendUser: !regenerate,
-            attachments,
-          });
-          return sendJson(res, 200, {
-            text: result.text,
-            mood: result.mood,
-            message: result.message,
-            usage: result.usage,
-          });
+          activeChats += 1;
+          try {
+            const result = await agent.runTurn({
+              sessionId,
+              text,
+              emit: (e) => events.push(e),
+              appendUser: !regenerate,
+              attachments,
+            });
+            return sendJson(res, 200, {
+              text: result.text,
+              mood: result.mood,
+              message: result.message,
+              usage: result.usage,
+            });
+          } finally {
+            activeChats -= 1;
+          }
         }
 
         res.writeHead(200, {
@@ -439,6 +556,7 @@ export function createApp({ config, store, agent, token, vault: injectedVault })
         const write = (event) => res.write(`data: ${JSON.stringify(event)}\n\n`);
         const controller = new AbortController();
         req.on('close', () => controller.abort());
+        activeChats += 1;
         try {
           await agent.runTurn({
             sessionId,
@@ -452,6 +570,8 @@ export function createApp({ config, store, agent, token, vault: injectedVault })
         } catch (error) {
           if (!controller.signal.aborted)
             write({ type: 'error', message: String(error?.message ?? error) });
+        } finally {
+          activeChats -= 1;
         }
         res.end();
         return;
@@ -459,6 +579,7 @@ export function createApp({ config, store, agent, token, vault: injectedVault })
 
       // ---- speech-to-text ----
       if (req.method === 'POST' && pathname === '/api/stt') {
+        initiative.activity();
         const audio = await readBody(req, MAX_AUDIO);
         if (!audio.length) return sendJson(res, 400, { error: 'audio body is empty' });
         const result = await transcribe({
@@ -473,6 +594,7 @@ export function createApp({ config, store, agent, token, vault: injectedVault })
 
       // ---- text-to-speech (streams PCM by default) ----
       if (req.method === 'POST' && pathname === '/api/tts') {
+        initiative.activity();
         const body = await readJson(req);
         const text = String(body.text ?? '').trim();
         if (!text) return sendJson(res, 400, { error: 'text is required' });
@@ -545,6 +667,7 @@ export function createApp({ config, store, agent, token, vault: injectedVault })
       if (sessionMatch) {
         const id = sessionMatch[1];
         if (req.method === 'GET') {
+          activeSessionId = id;
           const messages = store.messages(id);
           return sendJson(res, 200, { session: store.session(id), messages });
         }

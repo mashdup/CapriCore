@@ -349,6 +349,55 @@ fn hide_pet(app: AppHandle) {
     }
 }
 
+/// Moves the character window around the current monitor for avatar movement requests
+/// and optional initiative roaming.
+#[tauri::command]
+fn pet_move(app: AppHandle, direction: String, step: Option<i32>) -> Result<(), String> {
+    let Some(window) = app.get_webview_window("pet") else {
+        return Ok(());
+    };
+    let Ok(position) = window.outer_position() else {
+        return Ok(());
+    };
+    let Ok(size) = window.outer_size() else {
+        return Ok(());
+    };
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return Ok(());
+    };
+    let area = monitor.position();
+    let screen = monitor.size();
+    let min_x = area.x;
+    let min_y = area.y;
+    let max_x = (area.x + screen.width as i32 - size.width as i32).max(min_x);
+    let margin_bottom = 56;
+    let max_y = (area.y + screen.height as i32 - size.height as i32 - margin_bottom).max(min_y);
+    let distance = step.unwrap_or(180).clamp(40, 900);
+    let mut x = position.x;
+    let mut y = position.y;
+    match direction.as_str() {
+        "left" => x -= distance,
+        "right" => x += distance,
+        "up" => y -= distance,
+        "down" => y += distance,
+        "center" => {
+            x = area.x + (screen.width as i32 - size.width as i32) / 2;
+            y = max_y;
+        }
+        _ => {}
+    }
+    x = x.clamp(min_x, max_x);
+    y = y.clamp(min_y, max_y);
+    window
+        .set_position(PhysicalPosition::new(x, y))
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     app.exit(0);
@@ -454,6 +503,7 @@ fn main() {
             toggle_pin,
             pin_state,
             hide_pet,
+            pet_move,
             quit_app,
             minimize_window,
             toggle_maximize,
