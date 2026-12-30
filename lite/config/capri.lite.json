@@ -110,6 +110,6 @@
       "edit",
       "load_skill"
     ],
-    "maxIterations": 8
+    "maxIterations": 100
   }
 }

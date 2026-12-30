@@ -385,7 +385,7 @@ The core listens on `127.0.0.1` only and is locked down:
    conversation summary + current time.
 3. The LLM is called with OpenAI function schemas (only currently-permitted tools are
    advertised). If it calls tools, they execute and results are fed back, looping up to
-   `tools.maxIterations` times. Attachments become `image_url` / text parts.
+   `tools.maxIterations` times (default 100). Attachments become `image_url` / text parts.
 4. The reply streams to the browser, a leading `[mood:…]` (or bare `[happy]`) tag drives
    the avatar expression and is stripped from stored history, then the assistant message
    is saved. When `memory.autoExtract` is on, durable owner facts are extracted in the

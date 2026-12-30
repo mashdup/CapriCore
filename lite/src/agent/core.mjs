@@ -203,7 +203,7 @@ export class AgentCore {
   }
 
   get maxIterations() {
-    return Math.max(1, this.config.tools?.maxIterations ?? 8);
+    return Math.max(1, this.config.tools?.maxIterations ?? 100);
   }
 
   get factoryFile() {
