@@ -640,6 +640,14 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
             finalText += event.text;
             setMarkdown(assistantBody, finalText);
             scrollToBottom();
+          } else if (event.type === 'reset') {
+            finalText = '';
+            firstDelta = false;
+            toolChip = null;
+            for (const chip of assistant.querySelectorAll('.tool-chip')) chip.remove();
+            assistantBody.textContent = '';
+            assistantBody.append(typing);
+            setThinking(true);
           } else if (event.type === 'tool') {
             if (!toolChip || event.status === 'start') {
               toolChip = document.createElement('div');

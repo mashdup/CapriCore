@@ -40,6 +40,34 @@ const DEFAULT_CONTEXT = {
   summarize: true,
 };
 
+const ACTION_CLAIM_PATTERNS = [
+  /\bi(?:\s+(?:have|just|already|actually|also)|'ve){0,2}\s+(?:opened|launched|started|sent|ran|executed|wrote|saved|created|deleted|removed|checked|searched|browsed|visited|took|clicked|typed|painted|navigated|downloaded|installed|moved|copied|closed|enabled|disabled|fixed|found)\b/i,
+  /^\s*(?:done\b|there\b|found it\b|opened\b|sent\b)/i,
+  /\b(?:there it is|there you go|it'?s open(?:ed)?|it is open(?:ed)?|now open|opened it|sent it|it'?s done|all set|exit code 0|found it)\b/i,
+  /\b(?:task manager|browser|page|window|app|program|process|file|folder)\s+(?:is|'s)\s+(?:open|up|running|closed|started|done)\b/i,
+];
+const OFFER_PATTERNS = [
+  /\b(?:want me to|would you like me to|should i|shall i|do you want me to|i can do that|i could do that|let me know if you (?:want|need)|just say the word|say the word|would you like that)\b/i,
+  /\bi(?:'ll| will| can|could|would|am going to|'m going to)\s+(?:go ahead and\s+)?(?:open|check|look|search|browse|run|read|write|take|grab|pull|find|do that|handle that|take care of)\b/i,
+];
+const REFUSAL_PATTERNS = [
+  /\bi\s+(?:can'?t|cannot|can not|am unable to|am not able to)\b/i,
+  /\bi(?:'m| am) (?:not able|unable) to\b/i,
+  /\bi\s+(?:don'?t|do not) have (?:access|internet|web|browsing|a browser|tools|the ability)\b/i,
+];
+
+/** True when a no-tool reply claims an action happened or offers to do it. */
+export function needsToolNudge(text) {
+  const value = String(text ?? '');
+  if (!value.trim()) return false;
+  return [...ACTION_CLAIM_PATTERNS, ...OFFER_PATTERNS, ...REFUSAL_PATTERNS].some((pattern) =>
+    pattern.test(value),
+  );
+}
+
+const TOOL_NUDGE =
+  'AUTOMATIC TOOL CHECK: your previous reply did not call any tool. If the owner asked you to do something a tool can do (open a program or URL, run a command, browse a page, take a screenshot, read/write files, search, remember, check time/screen), call the right tool NOW in this reply and then answer from its real result. Do not offer, ask permission, or claim an action you did not perform with a tool. If the owner only wanted conversation, reply normally without pretending anything happened.';
+
 function sanitizeTitle(raw) {
   let text = String(raw ?? '')
     .replace(/\s+/g, ' ')
@@ -96,7 +124,7 @@ export class AgentCore {
   }
 
   get maxIterations() {
-    return Math.max(1, this.config.tools?.maxIterations ?? 6);
+    return Math.max(1, this.config.tools?.maxIterations ?? 8);
   }
 
   get factoryFile() {
@@ -338,6 +366,9 @@ export class AgentCore {
     let usage = null;
     let streamed = '';
     let aborted = false;
+    let usedTools = false;
+    let nudged = false;
+    let preNudgeText = '';
 
     const onDelta = (delta) => {
       streamed += delta;
@@ -358,7 +389,26 @@ export class AgentCore {
         usage = response.usage ?? usage;
 
         if (!response.toolCalls.length) {
-          finalText = response.content;
+          const content = String(response.content ?? '');
+          // Safety net: if she replied without calling any tool but claimed an
+          // action happened (or offered to do it), nudge her once to actually act.
+          if (
+            content &&
+            !usedTools &&
+            !nudged &&
+            iteration < this.maxIterations - 1 &&
+            needsToolNudge(content)
+          ) {
+            nudged = true;
+            preNudgeText = content;
+            streamed = '';
+            finalText = '';
+            emit({ type: 'reset' });
+            messages.push({ role: 'assistant', content });
+            messages.push({ role: 'user', content: TOOL_NUDGE });
+            continue;
+          }
+          finalText = content;
           break;
         }
 
@@ -372,6 +422,7 @@ export class AgentCore {
           })),
         });
 
+        usedTools = true;
         for (const call of response.toolCalls) {
           emit({ type: 'tool', name: call.name, status: 'start' });
           const outcome = await executeTool(call.name, call.arguments, ctx);
@@ -420,6 +471,8 @@ export class AgentCore {
       if (error?.name !== 'AbortError' && error?.code !== 'ABORT_ERR') throw error;
       aborted = true;
     }
+
+    if (!aborted && !finalText && preNudgeText) finalText = preNudgeText;
 
     if (aborted) {
       const partial = stripMoodTag(streamed);

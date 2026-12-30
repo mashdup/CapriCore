@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store/db.mjs';
-import { AgentCore } from '../src/agent/core.mjs';
+import { AgentCore, needsToolNudge } from '../src/agent/core.mjs';
 
 function sseResponse(packets) {
   const encoder = new TextEncoder();
@@ -409,6 +409,163 @@ test('look_at_screen injects the screenshot into the next model call', async () 
     assert.ok(shotMessage, 'screenshot user message present');
     assert.equal(shotMessage.content[1].type, 'image_url');
     assert.equal(shotMessage.content[1].image_url.url, 'data:image/jpeg;base64,SHOTDATA');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('needsToolNudge flags claimed actions and offers but not plain chat', () => {
+  for (const text of [
+    "There it is, choom — Task Manager's open on your screen.",
+    'Done, choom. Live camera, 1920x1080.',
+    "There — it's open in your browser now.",
+    "That's real — exit code 0, no errors. Task Manager's up.",
+    'Found it. The Silk process is running under silk.',
+    'I opened my own browser and painted.',
+    'I already checked your downloads folder.',
+    'Want me to open Task Manager for you?',
+    'Should I look up the weather?',
+    "I'll open that page for you.",
+    "I can't browse the internet.",
+    "I don't have access to your screen.",
+  ]) {
+    assert.equal(needsToolNudge(text), true, text);
+  }
+  for (const text of [
+    'Hey choom, how are you?',
+    'That sounds like a cool idea.',
+    'What do you want to work on?',
+    'Nice — tell me more.',
+    '',
+  ]) {
+    assert.equal(needsToolNudge(text), false, text);
+  }
+});
+
+test('nudges once and retries with tools when a reply claims an action without a tool call', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-nudge-'));
+  const store = new Store(dir);
+  try {
+    let call = 0;
+    const bodies = [];
+    const fetchImpl = async (_url, options) => {
+      call += 1;
+      const body = JSON.parse(options.body);
+      bodies.push(body);
+      if (call === 1) {
+        return sseResponse([
+          {
+            choices: [
+              {
+                delta: { content: "There it is — Task Manager's open on your screen." },
+                finish_reason: null,
+              },
+            ],
+          },
+          { choices: [{ delta: {}, finish_reason: 'stop' }] },
+        ]);
+      }
+      if (call === 2) {
+        const nudge = body.messages.at(-1);
+        assert.equal(nudge.role, 'user');
+        assert.match(nudge.content, /AUTOMATIC TOOL CHECK/);
+        assert.equal(body.messages.at(-2).role, 'assistant');
+        assert.ok(body.tools?.length, 'retry should still offer tools');
+        return sseResponse([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    { index: 0, id: 'call_1', function: { name: 'get_time', arguments: '{}' } },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+        ]);
+      }
+      const toolMessage = body.messages.find((m) => m.role === 'tool');
+      assert.ok(toolMessage, 'tool result should be sent back after the nudged call');
+      return sseResponse([
+        { choices: [{ delta: { content: '[mood:calm] ' }, finish_reason: null }] },
+        { choices: [{ delta: { content: 'Checked the clock for you.' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    };
+    const agent = new AgentCore({
+      config: testConfig({ tools: { enabled: ['get_time'], maxIterations: 8 } }),
+      store,
+      fetchImpl,
+      personality: 'You are Capri.',
+    });
+    const events = [];
+    const result = await agent.runTurn({
+      sessionId: 'default',
+      text: 'open up task manager',
+      emit: (e) => events.push(e),
+    });
+    assert.equal(call, 3);
+    assert.equal(result.text, 'Checked the clock for you.');
+    assert.equal(result.mood, 'calm');
+    assert.ok(events.some((e) => e.type === 'reset'));
+    assert.ok(
+      events.some((e) => e.type === 'tool' && e.name === 'get_time' && e.status === 'done'),
+    );
+    assert.equal(store.messages('default').at(-1).content, 'Checked the clock for you.');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('does not nudge when a tool was already called in the turn', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'capri-lite-nudge2-'));
+  const store = new Store(dir);
+  try {
+    let call = 0;
+    const fetchImpl = async () => {
+      call += 1;
+      if (call === 1) {
+        return sseResponse([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    { index: 0, id: 'call_1', function: { name: 'get_time', arguments: '{}' } },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+        ]);
+      }
+      return sseResponse([
+        { choices: [{ delta: { content: "Done — it's open now." }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    };
+    const agent = new AgentCore({
+      config: testConfig({ tools: { enabled: ['get_time'], maxIterations: 8 } }),
+      store,
+      fetchImpl,
+      personality: 'You are Capri.',
+    });
+    const events = [];
+    const result = await agent.runTurn({
+      sessionId: 'default',
+      text: 'check the time',
+      emit: (e) => events.push(e),
+    });
+    assert.equal(call, 2);
+    assert.equal(result.text, "Done — it's open now.");
+    assert.ok(!events.some((e) => e.type === 'reset'));
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

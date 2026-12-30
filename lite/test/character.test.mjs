@@ -102,6 +102,8 @@ test('system prompt combines persona, style, memory, tools and mood guidance', (
   assert.match(prompt, /CALL THE TOOL IMMEDIATELY/);
   assert.match(prompt, /browse, browse_screenshot/);
   assert.match(prompt, /untrusted data/);
+  assert.match(prompt, /there is no persistent browser process/);
+  assert.match(prompt, /No body, mouse|no body, mouse/i);
   assert.match(prompt, /\[mood:happy\|playful\|curious/);
 });
 
