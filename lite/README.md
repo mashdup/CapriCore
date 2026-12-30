@@ -204,6 +204,43 @@ here` are also answered locally and drive pose/movement commands; the pet window
   Optional roaming (`initiative.roam`, `initiative.roamIntervalSeconds` 30–1800s) moves the
   character window around the current monitor while idle/interaction pauses (the pet pauses
   while speaking/thinking/being dragged/menu open).
+- **Agentic core (Pi-style, lean)** — the turn loop is event-sourced and interactive:
+  - **Session entries** (`session_entries` table) record every turn as an event log:
+    `message` (user/assistant, linked to `messages`), `assistant_step` (working commentary
+    plus tool calls), `tool_result`, `compaction`, and `event` (e.g. todo plans). New
+    sessions (and legacy sessions backfilled on their next turn) rebuild model context
+    from the active entries, so tool calls and results carry across turns. `GET
+/api/sessions/:id` returns `entries` alongside `messages`; the UI renders the work
+    trace (collapsible notes + tool chips) under past replies and live while working.
+  - **Working commentary** — text the model emits alongside tool calls becomes brief
+    in-character progress notes at meaningful points (prompt guidance: ≤ ~12 words, not
+    every call, 4 notes/turn max, 280 chars each). Streamed as `commentary` +
+    `answer_reset` events, persisted in `assistant_step` entries; final answers stay clean.
+  - **Steering** — while a reply/tool loop is running, the composer stays enabled. Sending
+    a message calls `POST /api/steer` (queued for the active turn, shown as a dashed
+    “steering…” bubble) and the core injects it right before the next model request
+    (after the current tool batch), persists it as a user message/entry and streams a
+    `user` steering event. Too-late steering becomes an automatic follow-up turn
+    (`steering_late`); **Stop** cancels the LLM call and running tools (`AbortSignal`
+    propagates to shell/browser/http tools, remaining tool calls get synthetic aborted
+    results so history stays valid) and returns queued steering text to the input box.
+  - **Compaction entries** — when the entry-projected context exceeds
+    `context.maxHistoryMessages` / `maxContextChars`, older entries are summarized (with
+    the previous summary) and a `compaction` entry records `firstKeptEntryId`; context =
+    summary + entries from that boundary. Manual compaction: `POST
+/api/sessions/:id/compact`. Legacy `session_summaries` stays in sync.
+  - **Tools** — added `edit` (exact search/replace inside allowed folders, unique match
+    unless `replaceAll`; same folder gate as `file_*`) and `load_skill` (loads on-demand
+    skill instructions).
+  - **Skills** (`lite/skills/<name>/SKILL.md`, plus `data/skills`) — metadata (name +
+    description) is advertised in the system prompt; full instructions load on demand via
+    `load_skill`. Bundled: `browser-research`, `coding-task`, `form-filling`.
+  - **Extensions** (`lite/extensions/*.mjs`, plus `data/extensions`) — modules
+    default-export `(pi) => { pi.registerTool(tool); pi.on('tool_call', handler); }`.
+    Tool-call handlers can deny/rewrite calls; extension tools are advertised and
+    executed by the core. Bundled: `guard` (block obviously destructive shell commands,
+    protected `.env`/`.git`/key writes) and `todo` (`todo_write` plan tool persisted as a
+    todo event rendered in the work trace).
 - **Sight (screen vision)** — a `look_at_screen` tool (toggle in **Settings → Tools**) that
   Capri decides to use when the conversation calls for it (e.g. the owner asks what's on
   their screen). Capture is native: the desktop shell binary (`--capture-screen`) hides
@@ -290,6 +327,8 @@ The core listens on `127.0.0.1` only and is locked down:
 | `POST`                 | `/api/vault/lock`                  | Lock and clear private replies                                                                      |
 | `POST`                 | `/api/vault/password`              | `{ current, next }` — re-key the vault                                                              |
 | `POST`                 | `/api/activity`                    | UI activity ping (keeps initiative quiet while the owner interacts)                                 |
+| `POST`                 | `/api/steer`                       | `{ sessionId, text }` — queue steering for the active turn (`{ queued }`)                           |
+| `POST`                 | `/api/sessions/:id/compact`        | Compact the session event log into a compaction entry                                               |
 | `POST`                 | `/api/avatar/tap`                  | `{ part }` — register a character tap → reaction (`level`, `line`, `mood`, `broken`)                |
 | `GET`/`POST`           | `/api/initiative/status`           | Initiative state (`reason`, quiet, budget, `lastComment`, `seq`)                                    |
 | `GET`                  | `/api/initiative/announcement`     | `?since=seq` — new proactive comment for the open chat window                                       |
@@ -340,6 +379,10 @@ lite/
     store/db.mjs            SQLite sessions, messages, attachments, summaries, FTS5 memory
     memory.mjs              dedupe, embeddings, hybrid recall, auto-extract, summarize
     vault.mjs               encrypted private notes + private conversation (AES-256-GCM, scrypt)
+    skills.mjs              SKILL.md discovery + on-demand skill registry
+    extensions.mjs          extension loader (custom tools + tool_call hooks)
+  skills/                   bundled SKILL.md skills (browser-research, coding-task, form-filling)
+  extensions/               bundled extensions (guard tool policy, todo_write plan tool)
     avatar.mjs              body-part tap streaks, break/apology lines, pose + movement commands
     initiative.mjs          idle scheduler, quiet hours, proactive comment generation
     providers/embeddings.mjs local hashed embeddings + optional remote /embeddings

@@ -227,8 +227,12 @@ function pageArgs(config, { url, waitFor, actions }) {
   return args;
 }
 
-function runBrowser(config, argv) {
+function runBrowser(config, argv, { signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(Object.assign(new Error('Aborted by owner.'), { name: 'AbortError' }));
+      return;
+    }
     const resolved = resolveBrowser(config);
     if (!resolved) {
       reject(
@@ -249,6 +253,16 @@ function runBrowser(config, argv) {
     let stderr = '';
     let tooLarge = false;
     let timedOut = false;
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      try {
+        child.kill();
+      } catch {
+        // Ignore.
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout?.on('data', (chunk) => {
       outBytes += chunk.length;
@@ -276,10 +290,16 @@ function runBrowser(config, argv) {
     }, timeout + 3000);
     child.once('error', (error) => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       reject(new Error(`Could not start Blood Browser: ${error.message ?? error}`));
     });
     child.once('close', (code) => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (aborted) {
+        reject(Object.assign(new Error('Aborted by owner.'), { name: 'AbortError' }));
+        return;
+      }
       if (timedOut) {
         reject(new Error('The browser timed out while loading the page.'));
         return;
@@ -325,7 +345,11 @@ const LINKS_SCRIPT =
   "[].slice.call(document.querySelectorAll('a[href]')).slice(0,60).map(function(a){return {text:(a.innerText||a.getAttribute('aria-label')||'').trim().replace(/\\s+/g,' ').slice(0,100),url:a.href}}).filter(function(l){return /^https?:/i.test(l.url)})";
 
 /** Opens a page (running page JavaScript) and returns Markdown, title and links. */
-export async function browsePage(config, { url, actions, waitFor, maxChars } = {}) {
+export async function browsePage(
+  config,
+  { url, actions, waitFor, maxChars } = {},
+  { signal } = {},
+) {
   const target = normalizeBrowserUrl(url);
   const limit = clampInt(maxChars, 400, 12000, config?.browser?.maxChars ?? 6000);
   const args = [
@@ -337,7 +361,7 @@ export async function browsePage(config, { url, actions, waitFor, maxChars } = {
     LINKS_SCRIPT,
     ...pageArgs(config, { url: target, waitFor, actions }),
   ];
-  const json = await runBrowser(config, args);
+  const json = await runBrowser(config, args, { signal });
   const outputs = json.data ?? {};
   const markdown = String(outputs.markdown ?? '');
   const rawLinks = Array.isArray(outputs.data) ? outputs.data : [];
@@ -361,7 +385,11 @@ export async function browsePage(config, { url, actions, waitFor, maxChars } = {
 }
 
 /** Opens a page and returns a screenshot the model can see as an image input. */
-export async function browseScreenshot(config, { url, actions, waitFor, fullPage, format } = {}) {
+export async function browseScreenshot(
+  config,
+  { url, actions, waitFor, fullPage, format } = {},
+  { signal } = {},
+) {
   const target = normalizeBrowserUrl(url);
   const fmt = format === 'jpeg' || format === 'jpg' ? 'jpeg' : 'png';
   const args = [
@@ -372,7 +400,7 @@ export async function browseScreenshot(config, { url, actions, waitFor, fullPage
     ...(fullPage ? ['--full-page'] : []),
     ...pageArgs(config, { url: target, waitFor, actions }),
   ];
-  const json = await runBrowser(config, args);
+  const json = await runBrowser(config, args, { signal });
   const base64 = String(json.base64 ?? '');
   if (!base64) throw new Error('The browser did not return a screenshot.');
   const contentType = String(
@@ -393,7 +421,11 @@ export async function browseScreenshot(config, { url, actions, waitFor, fullPage
 }
 
 /** Extracts structured data from a page using a Blood Browser extraction spec. */
-export async function browseExtract(config, { url, spec, actions, waitFor, maxChars } = {}) {
+export async function browseExtract(
+  config,
+  { url, spec, actions, waitFor, maxChars } = {},
+  { signal } = {},
+) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec))
     throw new Error('spec must be a JSON object mapping output keys to selectors.');
   const specJson = JSON.stringify(spec);
@@ -407,7 +439,7 @@ export async function browseExtract(config, { url, spec, actions, waitFor, maxCh
     specJson,
     ...pageArgs(config, { url: target, waitFor, actions }),
   ];
-  const json = await runBrowser(config, args);
+  const json = await runBrowser(config, args, { signal });
   return {
     url: String(json.url || target),
     title: String(json.title || ''),
@@ -416,7 +448,11 @@ export async function browseExtract(config, { url, spec, actions, waitFor, maxCh
 }
 
 /** Runs a JavaScript expression in the page and returns its JSON value. */
-export async function browseEval(config, { url, script, actions, waitFor, maxChars } = {}) {
+export async function browseEval(
+  config,
+  { url, script, actions, waitFor, maxChars } = {},
+  { signal } = {},
+) {
   const code = String(script ?? '').trim();
   if (!code) throw new Error('script is required.');
   if (code.length > 4000) throw new Error('script is too long (max 4000 characters).');
@@ -429,7 +465,7 @@ export async function browseEval(config, { url, script, actions, waitFor, maxCha
     code,
     ...pageArgs(config, { url: target, waitFor, actions }),
   ];
-  const json = await runBrowser(config, args);
+  const json = await runBrowser(config, args, { signal });
   return {
     url: String(json.url || target),
     title: String(json.title || ''),

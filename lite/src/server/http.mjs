@@ -242,6 +242,7 @@ export function createApp({
   const avatar = new AvatarInteraction({ config });
   let activeChats = 0;
   let activeSessionId = 'default';
+  const activeTurns = new Map();
   const initiative =
     injectedInitiative ??
     new InitiativeService({
@@ -497,6 +498,21 @@ export function createApp({
       }
 
       // ---- chat ----
+      // Steering: queue text into a running turn; applied before the next model call.
+      if (req.method === 'POST' && pathname === '/api/steer') {
+        const body = await readJson(req);
+        const sessionId = body.sessionId || 'default';
+        const text = String(body.text ?? '').trim();
+        if (!text) return sendJson(res, 400, { error: 'text is required' });
+        if (text.length > 2000) return sendJson(res, 400, { error: 'Steering text is too long.' });
+        const runtime = activeTurns.get(sessionId);
+        if (!runtime) return sendJson(res, 200, { queued: false });
+        if (runtime.queue.length >= 6)
+          return sendJson(res, 409, { error: 'Too many steering messages.' });
+        initiative.activity();
+        runtime.queue.push(text);
+        return sendJson(res, 200, { queued: true });
+      }
       if (req.method === 'POST' && pathname === '/api/chat') {
         const body = await readJson(req, MAX_CHAT);
         const sessionId = body.sessionId || 'default';
@@ -565,6 +581,14 @@ export function createApp({
               }): “${latestComment.text}”. It is not part of the saved conversation history; the owner may be replying to it. Continue naturally if relevant, and never claim to have seen the screen unless that comment was based on it.`
             : null;
 
+        if (activeTurns.has(sessionId))
+          return sendJson(res, 409, {
+            error: 'A reply is already in progress. Send it as a steering message instead.',
+          });
+        const runtime = { queue: [] };
+        activeTurns.set(sessionId, runtime);
+        const steer = { drain: () => runtime.queue.splice(0) };
+
         if (body.stream === false) {
           const events = [];
           activeChats += 1;
@@ -576,15 +600,19 @@ export function createApp({
               appendUser: !regenerate,
               attachments,
               ambient,
+              steer,
             });
+            const lateSteering = runtime.queue.splice(0);
             return sendJson(res, 200, {
               text: result.text,
               mood: result.mood,
               message: result.message,
               usage: result.usage,
+              ...(lateSteering.length ? { steering: lateSteering } : {}),
             });
           } finally {
             activeChats -= 1;
+            activeTurns.delete(sessionId);
           }
         }
 
@@ -607,13 +635,17 @@ export function createApp({
             appendUser: !regenerate,
             attachments,
             ambient,
+            steer,
           });
+          const lateSteering = runtime.queue.splice(0);
+          if (lateSteering.length) write({ type: 'steering_late', messages: lateSteering });
           res.write('data: [DONE]\n\n');
         } catch (error) {
           if (!controller.signal.aborted)
             write({ type: 'error', message: String(error?.message ?? error) });
         } finally {
           activeChats -= 1;
+          activeTurns.delete(sessionId);
         }
         res.end();
         return;
@@ -711,7 +743,8 @@ export function createApp({
         if (req.method === 'GET') {
           activeSessionId = id;
           const messages = store.messages(id);
-          return sendJson(res, 200, { session: store.session(id), messages });
+          const entries = store.entries ? store.entries(id) : [];
+          return sendJson(res, 200, { session: store.session(id), messages, entries });
         }
         if (req.method === 'PATCH') {
           const body = await readJson(req);
@@ -729,6 +762,10 @@ export function createApp({
         return sendJson(res, 200, { reset: true });
       }
       // Truncate a conversation from a message onward (used by edit-and-resend).
+      const compactMatch = /^\/api\/sessions\/([^/]+)\/compact$/.exec(pathname);
+      if (compactMatch && req.method === 'POST') {
+        return sendJson(res, 200, await agent.compactSession(compactMatch[1]));
+      }
       const truncateMatch = /^\/api\/sessions\/([^/]+)\/truncate$/.exec(pathname);
       if (truncateMatch && req.method === 'POST') {
         const body = await readJson(req);

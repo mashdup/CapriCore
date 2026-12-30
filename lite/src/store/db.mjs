@@ -29,6 +29,19 @@ function ensureColumn(db, table, column, definition) {
   if (!columns.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
+function hydrateEntry(row) {
+  if (!row) return row;
+  const entry = { ...row };
+  if (typeof entry.data === 'string') {
+    try {
+      entry.data = JSON.parse(entry.data);
+    } catch {
+      entry.data = null;
+    }
+  }
+  return entry;
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
@@ -82,6 +95,17 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT
 );
+CREATE TABLE IF NOT EXISTS session_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  parent_id INTEGER,
+  kind TEXT NOT NULL,
+  role TEXT,
+  content TEXT NOT NULL DEFAULT '',
+  data TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_entries_session ON session_entries(session_id, id);
 `;
 
 function parseLogRow(row) {
@@ -174,6 +198,7 @@ export class Store {
   deleteSession(id) {
     this.db.prepare('DELETE FROM messages WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM session_summaries WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM session_entries WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
   }
 
@@ -210,6 +235,7 @@ export class Store {
   resetSession(id) {
     this.db.prepare('DELETE FROM messages WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM session_summaries WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM session_entries WHERE session_id = ?').run(id);
     this.touchSession(id);
   }
 
@@ -402,7 +428,10 @@ export class Store {
     const result = this.db
       .prepare('DELETE FROM messages WHERE id = ? AND session_id = ?')
       .run(Number(messageId), sessionId);
-    if (result.changes) this.touchSession(sessionId);
+    if (result.changes) {
+      this._trimEntriesForDeletedMessage(sessionId, messageId);
+      this.touchSession(sessionId);
+    }
     return result.changes > 0;
   }
 
@@ -410,7 +439,14 @@ export class Store {
     const result = this.db
       .prepare('DELETE FROM messages WHERE session_id = ? AND id >= ?')
       .run(sessionId, Number(fromId));
-    if (result.changes) this.touchSession(sessionId);
+    if (result.changes) {
+      const entry = this._findMessageEntry(sessionId, fromId);
+      if (entry)
+        this.db
+          .prepare('DELETE FROM session_entries WHERE session_id = ? AND id >= ?')
+          .run(sessionId, entry.id);
+      this.touchSession(sessionId);
+    }
     return result.changes;
   }
 
@@ -421,10 +457,126 @@ export class Store {
       )
       .get(sessionId);
     const lastUserId = row?.id ?? 0;
+    this.db
+      .prepare(
+        "DELETE FROM session_entries WHERE session_id = ? AND id > COALESCE((SELECT MAX(id) FROM session_entries WHERE session_id = ? AND kind = 'message' AND role = 'user'), 0) AND kind != 'compaction'",
+      )
+      .run(sessionId, sessionId);
     const result = this.db
       .prepare("DELETE FROM messages WHERE session_id = ? AND role = 'assistant' AND id > ?")
       .run(sessionId, lastUserId);
     return result.changes;
+  }
+
+  _findMessageEntry(sessionId, messageId) {
+    const target = Number(messageId);
+    const rows = this.db
+      .prepare(
+        "SELECT id, data FROM session_entries WHERE session_id = ? AND kind = 'message' ORDER BY id DESC",
+      )
+      .all(sessionId);
+    for (const row of rows) {
+      let data = null;
+      try {
+        data = row.data ? JSON.parse(row.data) : null;
+      } catch {
+        data = null;
+      }
+      if (Number(data?.messageId) === target) return { id: row.id };
+    }
+    return null;
+  }
+
+  _trimEntriesForDeletedMessage(sessionId, messageId) {
+    const entry = this._findMessageEntry(sessionId, messageId);
+    if (!entry) return;
+    const rows = this.db
+      .prepare(
+        "SELECT id FROM session_entries WHERE session_id = ? AND kind = 'message' ORDER BY id ASC",
+      )
+      .all(sessionId);
+    let previousId = 0;
+    for (const row of rows) {
+      if (row.id >= entry.id) break;
+      previousId = row.id;
+    }
+    this.db
+      .prepare('DELETE FROM session_entries WHERE session_id = ? AND id > ? AND id <= ?')
+      .run(sessionId, previousId, entry.id);
+  }
+
+  // ---- session entries (event log: messages, tool calls/results, commentary, compaction) ----
+  entries(sessionId, { afterId = 0, limit = 4000 } = {}) {
+    return this.db
+      .prepare(
+        'SELECT id, session_id, parent_id, kind, role, content, data, created_at FROM session_entries WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT ?',
+      )
+      .all(sessionId, Number(afterId) || 0, Math.min(20000, Math.max(1, Number(limit) || 4000)))
+      .map(hydrateEntry);
+  }
+
+  lastEntry(sessionId) {
+    return hydrateEntry(
+      this.db
+        .prepare(
+          'SELECT id, session_id, parent_id, kind, role, content, data, created_at FROM session_entries WHERE session_id = ? ORDER BY id DESC LIMIT 1',
+        )
+        .get(sessionId),
+    );
+  }
+
+  addEntry(sessionId, { kind, role = null, content = '', data = null, parentId } = {}) {
+    if (!kind) throw new Error('Entry kind is required.');
+    const parent = parentId === undefined ? (this.lastEntry(sessionId)?.id ?? null) : parentId;
+    const now = Date.now();
+    const result = this.db
+      .prepare(
+        'INSERT INTO session_entries (session_id, parent_id, kind, role, content, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        sessionId,
+        parent,
+        kind,
+        role,
+        String(content ?? ''),
+        data ? JSON.stringify(data) : null,
+        now,
+      );
+    this.touchSession(sessionId);
+    return hydrateEntry(
+      this.db
+        .prepare(
+          'SELECT id, session_id, parent_id, kind, role, content, data, created_at FROM session_entries WHERE id = ?',
+        )
+        .get(result.lastInsertRowid),
+    );
+  }
+
+  /** Ensures legacy message-only sessions get entries before new event-log writes. */
+  backfillEntries(sessionId) {
+    const existing = this.db
+      .prepare('SELECT COUNT(*) AS n FROM session_entries WHERE session_id = ?')
+      .get(sessionId).n;
+    if (existing > 0) return 0;
+    const messages = this.messages(sessionId);
+    if (!messages.length) return 0;
+    let parent = null;
+    const insert = this.db.prepare(
+      'INSERT INTO session_entries (session_id, parent_id, kind, role, content, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    for (const message of messages) {
+      const result = insert.run(
+        sessionId,
+        parent,
+        'message',
+        message.role,
+        message.content,
+        JSON.stringify({ messageId: message.id }),
+        message.created_at ?? Date.now(),
+      );
+      parent = result.lastInsertRowid;
+    }
+    return messages.length;
   }
 
   lastUserMessage(sessionId) {

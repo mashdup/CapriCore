@@ -106,7 +106,9 @@
       "browse",
       "browse_screenshot",
       "browse_extract",
-      "browse_eval"
+      "browse_eval",
+      "edit",
+      "load_skill"
     ],
     "maxIterations": 8
   }

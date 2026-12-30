@@ -3,6 +3,7 @@ import { chat, complete } from '../providers/llm.mjs';
 import { openAiTools, executeTool, TOOLS, isToolAvailable } from './tools.mjs';
 import { buildSystemPrompt } from './prompt.mjs';
 import { MemoryService } from '../memory.mjs';
+import { createSkillRegistry } from '../skills.mjs';
 import {
   readPersonality,
   savePersonality,
@@ -39,6 +40,9 @@ const DEFAULT_CONTEXT = {
   keepRecentMessages: 8,
   summarize: true,
 };
+const MAX_ENTRY_RESULT_CHARS = 16000;
+const MAX_COMMENTARY_NOTES = 4;
+const MAX_COMMENTARY_CHARS = 280;
 
 const ACTION_CLAIM_PATTERNS = [
   /\bi(?:\s+(?:have|just|already|actually|also)|'ve){0,2}\s+(?:opened|launched|started|sent|ran|executed|wrote|saved|created|deleted|removed|checked|searched|browsed|visited|took|clicked|typed|painted|navigated|downloaded|installed|moved|copied|closed|enabled|disabled|fixed|found)\b/i,
@@ -113,14 +117,88 @@ export function messageContentForLlm(message, { includeImages = false } = {}) {
   ];
 }
 
+/** Converts one session entry into an OpenAI message shape (or null for non-model entries). */
+function modelItemForEntry(entry, attachmentsById, { includeImages = false } = {}) {
+  if (entry.kind === 'message') {
+    if (entry.role === 'user') {
+      const attachments = attachmentsById.get(Number(entry.data?.messageId)) ?? [];
+      return {
+        role: 'user',
+        content: messageContentForLlm({ content: entry.content, attachments }, { includeImages }),
+      };
+    }
+    if (entry.role === 'assistant') return { role: 'assistant', content: entry.content };
+    return null;
+  }
+  if (entry.kind === 'assistant_step') {
+    const calls = Array.isArray(entry.data?.toolCalls) ? entry.data.toolCalls : [];
+    return {
+      role: 'assistant',
+      content: entry.content || null,
+      ...(calls.length
+        ? {
+            tool_calls: calls.map((call) => ({
+              id: call.id,
+              type: 'function',
+              function: { name: call.name, arguments: call.arguments },
+            })),
+          }
+        : {}),
+    };
+  }
+  if (entry.kind === 'tool_result') {
+    return {
+      role: 'tool',
+      tool_call_id: entry.data?.toolCallId ?? `call_${entry.id}`,
+      content: entry.content || '{}',
+    };
+  }
+  return null;
+}
+
+function entryProjection(entries, attachmentsById) {
+  const items = [];
+  for (const entry of entries) {
+    const item = modelItemForEntry(entry, attachmentsById);
+    if (item) items.push({ entry, item });
+  }
+  return items;
+}
+
+/** Finds a safe suffix start (never splitting a tool call from its results). */
+function safeSuffixStart(projected, keepCount) {
+  if (!projected.length) return 0;
+  let start = projected.length;
+  let count = 0;
+  while (start > 0 && count < keepCount) {
+    start -= 1;
+    count += 1;
+  }
+  while (start > 0 && projected[start].entry.kind === 'tool_result') start -= 1;
+  return start;
+}
+
 export class AgentCore {
-  constructor({ config, store, fetchImpl = fetch, personality, memory, captureScreen }) {
+  constructor({
+    config,
+    store,
+    fetchImpl = fetch,
+    personality,
+    memory,
+    captureScreen,
+    skills,
+    extensions,
+  }) {
     this.config = config;
     this.store = store;
     this.fetchImpl = fetchImpl;
     this.personalityOverride = personality;
     this.memory = memory ?? new MemoryService({ store, config, fetchImpl });
     this.captureScreen = captureScreen;
+    const skillDirs = Array.isArray(config?.skills?.dirs) ? config.skills.dirs : undefined;
+    this.skills = skills ?? createSkillRegistry({ dirs: skillDirs });
+    this.extensionTools = extensions?.tools ?? {};
+    this.toolCallHandlers = extensions?.toolCallHandlers ?? [];
   }
 
   get maxIterations() {
@@ -139,11 +217,15 @@ export class AgentCore {
     return this.config.character?.name ?? 'Capri';
   }
 
-  /** Tool names enabled in config and currently permitted (e.g. shell/files). */
+  /** Tool names enabled in config and currently permitted (e.g. shell/files) plus extension tools. */
   availableToolNames() {
-    return (this.config.tools?.enabled ?? [])
+    const base = (this.config.tools?.enabled ?? [])
       .filter((name) => Object.hasOwn(TOOLS, name))
       .filter((name) => isToolAvailable(name, this.config));
+    for (const name of Object.keys(this.extensionTools)) {
+      if (!base.includes(name)) base.push(name);
+    }
+    return base;
   }
 
   /** Current personality, communication style and selectable style ids. */
@@ -181,35 +263,153 @@ export class AgentCore {
     return value.value ?? defaultPersonality(this.factoryFile);
   }
 
-  async systemPrompt(text, sessionId, ambient = null) {
+  async systemPrompt(text, sessionId, ambient = null, summaryOverride = undefined) {
     const personality =
       this.personalityOverride ??
       readPersonality({ dataDir: this.config.dataDir, factoryFile: this.factoryFile });
     const style = readCommunicationStyle(this.config.dataDir);
     const facts = text ? await this.memory.recall(text, 8) : [];
-    const summary = sessionId ? (this.store.getSummary(sessionId)?.content ?? null) : null;
+    const storedSummary = sessionId ? (this.store.getSummary?.(sessionId)?.content ?? null) : null;
+    const summary = summaryOverride !== undefined ? summaryOverride : storedSummary;
+    const toolNames = this.availableToolNames();
+    const skills = toolNames.includes('load_skill') ? (this.skills?.list?.() ?? []) : [];
     return buildSystemPrompt({
       personality,
       style,
       characterId: this.characterId,
       characterName: this.characterName,
       facts,
-      toolNames: this.availableToolNames(),
+      toolNames,
       summary,
       ambient,
+      skills,
     });
   }
 
   /**
-   * Builds the conversation history for the model, compacting older turns into
-   * a stored summary when the context budget is exceeded.
+   * Builds the conversation history for the model from the active session entries,
+   * compacting older entries into a compaction entry when the budget is exceeded.
    */
-  async buildHistory(sessionId) {
+  async buildHistory(sessionId, { forceCompact = false } = {}) {
     const context = { ...DEFAULT_CONTEXT, ...(this.config.context ?? {}) };
     const maxMessages = Math.max(2, Number(context.maxHistoryMessages) || 24);
     const maxChars = Math.max(1000, Number(context.maxContextChars) || 24000);
     const keepRecent = Math.max(2, Number(context.keepRecentMessages) || 8);
+    const entries = this.store.entries?.(sessionId) ?? [];
+    if (!entries.length) {
+      return this.buildLegacyHistory(sessionId, { context, maxMessages, maxChars, keepRecent });
+    }
 
+    const attachmentsById = new Map(
+      (this.store.messages?.(sessionId) ?? []).map((message) => [
+        message.id,
+        message.attachments ?? [],
+      ]),
+    );
+    const compactions = entries.filter((entry) => entry.kind === 'compaction');
+    let summary = null;
+    let active = entries.filter((entry) => entry.kind !== 'compaction');
+    if (compactions.length) {
+      const last = compactions.at(-1);
+      summary = last.content || null;
+      const firstKept = Number(last.data?.firstKeptEntryId ?? 0);
+      active = entries.filter(
+        (entry) =>
+          entry.kind !== 'compaction' && (firstKept ? entry.id >= firstKept : entry.id > last.id),
+      );
+    }
+    let projected = entryProjection(active, attachmentsById);
+    const totalChars = projected.reduce(
+      (sum, item) => sum + String(item.entry.content ?? '').length,
+      0,
+    );
+    const overBudget = forceCompact || projected.length > maxMessages || totalChars > maxChars;
+
+    if (overBudget && projected.length > keepRecent + 1) {
+      const start = safeSuffixStart(projected, keepRecent);
+      if (start > 0) {
+        const older = projected.slice(0, start);
+        const kept = projected.slice(start);
+        let fresh = null;
+        if (context.summarize !== false) {
+          const olderMessages = older.map((item) => ({
+            role: item.item.role,
+            content:
+              typeof item.item.content === 'string'
+                ? item.item.content.slice(0, 800)
+                : '[image attachment]',
+          }));
+          fresh = await this.memory.summarize(olderMessages);
+        }
+        if (fresh) {
+          const combined = summary ? `${summary}\n${fresh}` : fresh;
+          const trimmed = combined.slice(-4000);
+          const firstKeptEntryId = kept[0].entry.id;
+          const lastOlderMessageId =
+            [...older]
+              .reverse()
+              .find((item) => item.entry.kind === 'message' && item.entry.data?.messageId)?.entry
+              .data.messageId ?? 0;
+          this.store.addEntry?.(sessionId, {
+            kind: 'compaction',
+            role: 'system',
+            content: trimmed,
+            data: { firstKeptEntryId, upToEntryId: older.at(-1).entry.id },
+          });
+          this.store.setSummary?.(sessionId, trimmed, lastOlderMessageId || older.at(-1).entry.id);
+          summary = trimmed;
+        }
+        projected = kept;
+      }
+    } else if (projected.length > maxMessages) {
+      projected = projected.slice(safeSuffixStart(projected, maxMessages));
+    }
+
+    // Include images only for the two most recent user messages that have them.
+    const imageAllowedEntries = new Set();
+    for (let index = projected.length - 1; index >= 0 && imageAllowedEntries.size < 2; index -= 1) {
+      const { entry } = projected[index];
+      if (entry.kind !== 'message' || entry.role !== 'user') continue;
+      const attachments = attachmentsById.get(Number(entry.data?.messageId)) ?? [];
+      if (attachments.some((attachment) => attachment.kind === 'image' && attachment.dataUrl))
+        imageAllowedEntries.add(entry.id);
+    }
+
+    const history = [];
+    let pending = new Set();
+    const flushPending = () => {
+      for (const id of pending) {
+        history.push({
+          role: 'tool',
+          tool_call_id: id,
+          content: JSON.stringify({ error: 'Tool call was interrupted.' }),
+        });
+      }
+      pending = new Set();
+    };
+    for (const item of projected) {
+      if (item.entry.kind === 'tool_result') {
+        const callId = item.entry.data?.toolCallId;
+        if (callId && pending.has(callId)) pending.delete(callId);
+        history.push(item.item);
+        continue;
+      }
+      if (pending.size) flushPending();
+      if (item.entry.kind === 'assistant_step') {
+        for (const call of item.entry.data?.toolCalls ?? []) pending.add(call.id);
+      }
+      history.push(
+        modelItemForEntry(item.entry, attachmentsById, {
+          includeImages: imageAllowedEntries.has(item.entry.id),
+        }),
+      );
+    }
+    if (pending.size) flushPending();
+    return { history, summary };
+  }
+
+  /** Legacy message-table context path for sessions without entries. */
+  async buildLegacyHistory(sessionId, { context, maxMessages, maxChars, keepRecent }) {
     const stored = this.store.messages(sessionId);
     let summary = this.store.getSummary(sessionId);
     let messages = summary
@@ -236,13 +436,14 @@ export class AgentCore {
       messages = messages.slice(-maxMessages);
     }
 
-    // Include images only for the two most recent user messages that have them.
     const imageAllowed = new Set();
     for (let index = messages.length - 1; index >= 0 && imageAllowed.size < 2; index -= 1) {
       const message = messages[index];
       if (
         message.role === 'user' &&
-        (message.attachments ?? []).some((a) => a.kind === 'image' && a.dataUrl)
+        (message.attachments ?? []).some(
+          (attachment) => attachment.kind === 'image' && attachment.dataUrl,
+        )
       )
         imageAllowed.add(message.id);
     }
@@ -252,6 +453,18 @@ export class AgentCore {
       content: messageContentForLlm(message, { includeImages: imageAllowed.has(message.id) }),
     }));
     return { history, summary: summary?.content ?? null };
+  }
+
+  /** Manually compacts the session history into a compaction entry. */
+  async compactSession(sessionId) {
+    this.store.ensureSession({
+      id: sessionId,
+      title: this.characterName,
+      character: this.characterId,
+    });
+    this.store.backfillEntries?.(sessionId);
+    const { history, summary } = await this.buildHistory(sessionId, { forceCompact: true });
+    return { summary, historyCount: history.length };
   }
 
   /** Renames a session from its first exchange when it still has a default title. */
@@ -323,6 +536,7 @@ export class AgentCore {
     appendUser = true,
     attachments = [],
     ambient = null,
+    steer = null,
   }) {
     const cleanText = String(text ?? '').trim();
     if (appendUser && !cleanText && !(Array.isArray(attachments) && attachments.length))
@@ -333,6 +547,7 @@ export class AgentCore {
       title: this.characterName,
       character: this.characterId,
     });
+    this.store.backfillEntries?.(sessionId);
 
     let promptText = cleanText;
     if (appendUser) {
@@ -342,6 +557,12 @@ export class AgentCore {
         cleanText,
         Array.isArray(attachments) ? attachments : [],
       );
+      this.store.addEntry?.(sessionId, {
+        kind: 'message',
+        role: 'user',
+        content: cleanText,
+        data: { messageId: userMessage.id },
+      });
       emit({ type: 'user', message: userMessage });
     } else {
       // Regenerate: drop the trailing assistant reply and reuse the last user turn.
@@ -351,16 +572,25 @@ export class AgentCore {
       promptText = lastUser.content;
     }
 
-    const { history } = await this.buildHistory(sessionId);
-    const system = await this.systemPrompt(promptText, sessionId, ambient);
+    const { history, summary } = await this.buildHistory(sessionId);
+    const system = await this.systemPrompt(promptText, sessionId, ambient, summary);
     const messages = [{ role: 'system', content: system }, ...history];
     const tools = openAiTools(this.availableToolNames(), this.config);
+    for (const [name, tool] of Object.entries(this.extensionTools)) {
+      if (tools.some((entry) => entry.function.name === name)) continue;
+      tools.push({
+        type: 'function',
+        function: { name, description: tool.description, parameters: tool.parameters },
+      });
+    }
     const ctx = {
       store: this.store,
       config: this.config,
       sessionId,
       memory: this.memory,
       captureScreen: this.captureScreen,
+      skills: this.skills,
+      signal,
     };
 
     let finalText = '';
@@ -371,22 +601,88 @@ export class AgentCore {
     let usedTools = false;
     let nudged = false;
     let preNudgeText = '';
+    let commentaryCount = 0;
 
-    const onDelta = (delta) => {
-      streamed += delta;
-      emit({ type: 'delta', text: delta });
+    const drainSteering = () => {
+      const raw = typeof steer === 'function' ? steer() : (steer?.drain?.() ?? []);
+      if (!Array.isArray(raw) || !raw.length) return 0;
+      let added = 0;
+      for (const item of raw) {
+        const value = String(item ?? '').trim();
+        if (!value) continue;
+        const message = this.store.addMessage(sessionId, 'user', value, []);
+        this.store.addEntry?.(sessionId, {
+          kind: 'message',
+          role: 'user',
+          content: value,
+          data: { messageId: message.id },
+        });
+        emit({ type: 'user', message, steering: true });
+        messages.push({ role: 'user', content: value });
+        added += 1;
+      }
+      return added;
+    };
+
+    const runToolCall = async (call, args) => {
+      let rawArgs = args;
+      if (this.toolCallHandlers.length) {
+        let parsed = null;
+        try {
+          parsed = typeof rawArgs === 'string' ? JSON.parse(rawArgs || '{}') : (rawArgs ?? {});
+        } catch {
+          parsed = null;
+        }
+        if (parsed && typeof parsed === 'object') {
+          for (const { handler, extension } of this.toolCallHandlers) {
+            try {
+              const decision = await handler({ name: call.name, args: parsed, sessionId }, ctx);
+              if (decision && decision.allow === false) {
+                return {
+                  error: String(decision.reason ?? `Blocked by the ${extension} extension.`),
+                };
+              }
+              if (decision && decision.arguments && typeof decision.arguments === 'object') {
+                parsed = decision.arguments;
+                rawArgs = JSON.stringify(parsed);
+              }
+            } catch (error) {
+              return { error: `Extension ${extension} failed: ${String(error?.message ?? error)}` };
+            }
+          }
+        }
+      }
+      const extensionTool = this.extensionTools[call.name];
+      if (extensionTool) {
+        try {
+          const parsed =
+            typeof rawArgs === 'string' ? JSON.parse(rawArgs || '{}') : (rawArgs ?? {});
+          return { result: await extensionTool.execute(parsed, ctx) };
+        } catch (error) {
+          return { error: String(error?.message ?? error).slice(0, 500) };
+        }
+      }
+      return executeTool(call.name, rawArgs, ctx);
     };
 
     try {
       for (let iteration = 0; iteration < this.maxIterations; iteration += 1) {
         signal?.throwIfAborted();
+        drainSteering();
+        streamed = '';
+        let passText = '';
+        const passDelta = (delta) => {
+          passText += delta;
+          streamed += delta;
+          emit({ type: 'delta', text: delta });
+        };
         const response = await chat({
           config: this.config.llm,
           messages,
           tools: tools.length ? tools : undefined,
           signal,
           fetchImpl: this.fetchImpl,
-          onDelta,
+          onDelta: passDelta,
         });
         usage = response.usage ?? usage;
 
@@ -414,6 +710,33 @@ export class AgentCore {
           break;
         }
 
+        // Text alongside tool calls is working commentary at a meaningful point.
+        const note = stripMoodTag(String(response.content ?? '')).text.trim();
+        if (note) {
+          const clipped =
+            note.length > MAX_COMMENTARY_CHARS
+              ? `${note.slice(0, MAX_COMMENTARY_CHARS - 1).trimEnd()}…`
+              : note;
+          if (commentaryCount < MAX_COMMENTARY_NOTES) {
+            commentaryCount += 1;
+            emit({ type: 'commentary', text: clipped });
+          }
+          emit({ type: 'answer_reset' });
+          streamed = '';
+          finalText = '';
+        }
+        this.store.addEntry?.(sessionId, {
+          kind: 'assistant_step',
+          role: 'assistant',
+          content: note,
+          data: {
+            toolCalls: response.toolCalls.map((call) => ({
+              id: call.id,
+              name: call.name,
+              arguments: call.arguments,
+            })),
+          },
+        });
         messages.push({
           role: 'assistant',
           content: response.content || null,
@@ -425,10 +748,26 @@ export class AgentCore {
         });
 
         usedTools = true;
-        for (const call of response.toolCalls) {
-          emit({ type: 'tool', name: call.name, status: 'start' });
-          const outcome = await executeTool(call.name, call.arguments, ctx);
-          emit({ type: 'tool', name: call.name, status: 'done', ok: !outcome.error });
+        for (let callIndex = 0; callIndex < response.toolCalls.length; callIndex += 1) {
+          const call = response.toolCalls[callIndex];
+          emit({ type: 'tool', id: call.id, name: call.name, status: 'start' });
+          let outcome;
+          if (signal?.aborted) {
+            outcome = { error: 'Aborted by owner.' };
+          } else {
+            try {
+              outcome = await runToolCall(call, call.arguments);
+            } catch (error) {
+              outcome = { error: String(error?.message ?? error) };
+            }
+          }
+          emit({
+            type: 'tool',
+            id: call.id,
+            name: call.name,
+            status: 'done',
+            ok: !outcome.error,
+          });
           let result = outcome.error ? { error: outcome.error } : outcome.result;
           let imageDataUrl = null;
           let imageLabel = "Screenshot of the owner's screen (just captured):";
@@ -439,10 +778,17 @@ export class AgentCore {
             const { imageDataUrl: _omit, imageLabel: _omitLabel, ...rest } = result;
             result = rest;
           }
+          const resultContent = JSON.stringify(result);
           messages.push({
             role: 'tool',
             tool_call_id: call.id,
-            content: JSON.stringify(result),
+            content: resultContent,
+          });
+          this.store.addEntry?.(sessionId, {
+            kind: 'tool_result',
+            role: 'tool',
+            content: resultContent.slice(0, MAX_ENTRY_RESULT_CHARS),
+            data: { toolCallId: call.id, name: call.name, ok: !outcome.error },
           });
           if (imageDataUrl) {
             // Give the model the captured image as a vision input on the next pass.
@@ -454,15 +800,30 @@ export class AgentCore {
               ],
             });
           }
+          if (signal?.aborted) {
+            for (const rest of response.toolCalls.slice(callIndex + 1)) {
+              emit({ type: 'tool', id: rest.id, name: rest.name, status: 'done', ok: false });
+              const abortedResult = JSON.stringify({ error: 'Aborted by owner.' });
+              messages.push({ role: 'tool', tool_call_id: rest.id, content: abortedResult });
+              this.store.addEntry?.(sessionId, {
+                kind: 'tool_result',
+                role: 'tool',
+                content: abortedResult,
+                data: { toolCallId: rest.id, name: rest.name, ok: false },
+              });
+            }
+            throw Object.assign(new Error('Aborted by owner.'), { name: 'AbortError' });
+          }
         }
 
         if (iteration === this.maxIterations - 1) {
+          drainSteering();
           const closing = await chat({
             config: this.config.llm,
             messages,
             signal,
             fetchImpl: this.fetchImpl,
-            onDelta,
+            onDelta: passDelta,
           });
           finalText = closing.content;
           usage = closing.usage ?? usage;
@@ -481,6 +842,12 @@ export class AgentCore {
       const storedPartial = partial.text.trim();
       if (!storedPartial) return { text: '', mood: partial.mood, aborted: true };
       const assistantMessage = this.store.addMessage(sessionId, 'assistant', storedPartial);
+      this.store.addEntry?.(sessionId, {
+        kind: 'message',
+        role: 'assistant',
+        content: storedPartial,
+        data: { messageId: assistantMessage.id, mood: partial.mood ?? null, partial: true },
+      });
       return { text: storedPartial, mood: partial.mood, message: assistantMessage, aborted: true };
     }
 
@@ -488,6 +855,12 @@ export class AgentCore {
     mood = parsed.mood;
     const stored = parsed.text.trim();
     const assistantMessage = this.store.addMessage(sessionId, 'assistant', stored);
+    this.store.addEntry?.(sessionId, {
+      kind: 'message',
+      role: 'assistant',
+      content: stored,
+      data: { messageId: assistantMessage.id, mood },
+    });
 
     if (this.config.sessions?.autoTitle === true) {
       await this.autoTitleSession(sessionId, promptText, stored);

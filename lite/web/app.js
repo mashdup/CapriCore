@@ -63,6 +63,9 @@ const state = {
   services: null,
   vault: { status: null, messages: [], streaming: false, controller: null },
   initiativeSeq: 0,
+  steering: [],
+  followUps: [],
+  followUpTimer: null,
 };
 
 const els = {
@@ -395,14 +398,144 @@ function renderHistory(messages) {
   keepAtBottom();
 }
 
+/** Renders the session event log: messages, tool trace, commentary and compactions. */
+function renderEntryHistory(entries, messages = []) {
+  els.transcript.innerHTML = '';
+  const attachmentsById = new Map(
+    (messages ?? []).map((message) => [message.id, message.attachments ?? []]),
+  );
+  let pendingTrace = [];
+  let toolIndexById = new Map();
+
+  const appendTrace = (bubble, trace) => {
+    if (!trace.length) return;
+    const details = document.createElement('details');
+    details.className = 'trace';
+    const summary = document.createElement('summary');
+    const toolCount = trace.filter((item) => item.type === 'tool').length;
+    const noteCount = trace.filter((item) => item.type === 'note').length;
+    summary.textContent = `Working notes${noteCount ? ` · ${noteCount} note${noteCount === 1 ? '' : 's'}` : ''}${
+      toolCount ? ` · ${toolCount} tool call${toolCount === 1 ? '' : 's'}` : ''
+    }`;
+    details.append(summary);
+    for (const item of trace) {
+      const row = document.createElement('div');
+      if (item.type === 'note') {
+        row.className = 'trace-note';
+        row.textContent = item.text;
+      } else if (item.type === 'todo') {
+        row.className = 'trace-todo';
+        row.textContent = `📋 ${item.items
+          .map(
+            (step) =>
+              `${
+                step.status === 'done'
+                  ? '✓'
+                  : step.status === 'active'
+                    ? '▶'
+                    : step.status === 'blocked'
+                      ? '!'
+                      : '○'
+              } ${step.title}`,
+          )
+          .join(' · ')}`;
+      } else {
+        row.className = `trace-tool done${item.ok === false ? ' fail' : ''}`;
+        row.textContent = `${item.ok === false ? '✕' : '✓'} ${item.name}`;
+      }
+      details.append(row);
+    }
+    bubble.insertBefore(details, bubbleText(bubble));
+  };
+
+  for (const entry of entries) {
+    if (entry.kind === 'compaction') {
+      const marker = document.createElement('div');
+      marker.className = 'trace-compaction';
+      marker.textContent = '— earlier conversation summarized —';
+      els.transcript.append(marker);
+      pendingTrace = [];
+      toolIndexById = new Map();
+      continue;
+    }
+    if (entry.kind === 'message' && entry.role === 'user') {
+      pendingTrace = [];
+      toolIndexById = new Map();
+      const messageId = entry.data?.messageId ?? null;
+      const attachments = messageId ? (attachmentsById.get(Number(messageId)) ?? []) : [];
+      const bubble = addBubble('user', entry.content, {
+        time: entry.created_at,
+        messageId,
+        attachments,
+      });
+      if (messageId)
+        decorateBubble(bubble, {
+          role: 'user',
+          messageId,
+          text: entry.content,
+          time: entry.created_at,
+          isLast: false,
+        });
+      continue;
+    }
+    if (entry.kind === 'assistant_step') {
+      if (entry.content) pendingTrace.push({ type: 'note', text: entry.content });
+      for (const call of entry.data?.toolCalls ?? []) {
+        const item = { type: 'tool', name: call.name, ok: null, callId: call.id };
+        toolIndexById.set(call.id, item);
+        pendingTrace.push(item);
+      }
+      continue;
+    }
+    if (entry.kind === 'tool_result') {
+      const callId = entry.data?.toolCallId;
+      const item = callId ? toolIndexById.get(callId) : null;
+      if (item) item.ok = entry.data?.ok !== false;
+      else
+        pendingTrace.push({
+          type: 'tool',
+          name: entry.data?.name ?? 'tool',
+          ok: entry.data?.ok !== false,
+        });
+      continue;
+    }
+    if (entry.kind === 'event' && entry.data?.type === 'todo') {
+      pendingTrace.push({ type: 'todo', items: entry.data.items ?? [] });
+      continue;
+    }
+    if (entry.kind === 'message' && entry.role === 'assistant') {
+      const messageId = entry.data?.messageId ?? null;
+      const bubble = addBubble('assistant', entry.content, {
+        time: entry.created_at,
+        messageId,
+      });
+      appendTrace(bubble, pendingTrace);
+      decorateBubble(bubble, {
+        role: 'assistant',
+        messageId,
+        text: entry.content,
+        time: entry.created_at,
+        isLast: false,
+      });
+      pendingTrace = [];
+      toolIndexById = new Map();
+    }
+  }
+  updateLastAssistantActions();
+  if (!entries.some((entry) => entry.kind === 'message')) {
+    els.transcript.querySelectorAll('.msg').forEach((node) => node.remove());
+    renderWelcome();
+  }
+  keepAtBottom();
+}
+
 function clearWelcome() {
   els.transcript.querySelector('.welcome')?.remove();
 }
 
 function setBusy(busy) {
   state.busy = busy;
-  els.send.disabled = busy;
-  els.input.disabled = busy;
+  els.input.placeholder = busy ? 'Steer Capri while she works…' : 'Message Capri…';
 }
 
 // ---- message actions ----
@@ -576,7 +709,14 @@ async function addFiles(fileList) {
 async function sendMessage(text) {
   const value = String(text ?? els.input.value).trim();
   const attachments = state.pendingAttachments.slice();
-  if ((!value && !attachments.length) || state.busy) return;
+  if (!value && !attachments.length) return;
+  if (state.busy) {
+    if (!value || attachments.length) return;
+    els.input.value = '';
+    autoResize();
+    await sendSteering(value);
+    return;
+  }
   els.input.value = '';
   state.pendingAttachments = [];
   renderAttachmentTray();
@@ -585,6 +725,53 @@ async function sendMessage(text) {
   triggerGlitch({ strength: 0.7 });
   const userBubble = addBubble('user', value, { attachments });
   await runChat({ text: value, regenerate: false, attachments, userBubble });
+}
+
+async function sendSteering(text) {
+  clearWelcome();
+  const bubble = addBubble('user', text);
+  bubble.classList.add('steering');
+  const tag = document.createElement('div');
+  tag.className = 'steering-tag';
+  tag.textContent = 'steering…';
+  bubble.prepend(tag);
+  const entry = { text, bubble };
+  state.steering.push(entry);
+  try {
+    const result = await (
+      await api('/api/steer', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId: state.sessionId, text }),
+      })
+    ).json();
+    if (result.queued) return;
+    // No active turn on the server: run it as the next follow-up message.
+    state.steering = state.steering.filter((item) => item !== entry);
+    bubble.remove();
+    state.followUps.push(text);
+    scheduleFollowUps();
+  } catch (error) {
+    state.steering = state.steering.filter((item) => item !== entry);
+    bubble.remove();
+    els.input.value = [text, els.input.value].filter(Boolean).join('\n');
+    autoResize();
+    els.input.focus();
+    throw error;
+  }
+}
+
+function scheduleFollowUps() {
+  if (state.followUpTimer || state.busy) return;
+  const next = state.followUps.shift();
+  if (!next) return;
+  state.followUpTimer = setTimeout(async () => {
+    state.followUpTimer = null;
+    if (state.busy) {
+      state.followUps.unshift(next);
+      return;
+    }
+    await sendMessage(next).catch(() => {});
+  }, 25);
 }
 
 async function runChat({ text, regenerate = false, attachments = [], userBubble = null }) {
@@ -603,9 +790,24 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
   typing.className = 'typing';
   typing.innerHTML = '<i></i><i></i><i></i>';
   assistantBody.append(typing);
-  let toolChip = null;
+  let traceBox = null;
+  const toolChips = new Map();
   let firstDelta = false;
+  let lateSteering = [];
 
+  const ensureTrace = () => {
+    if (!traceBox) {
+      traceBox = document.createElement('div');
+      traceBox.className = 'trace';
+      assistant.insertBefore(traceBox, assistantBody);
+    }
+    return traceBox;
+  };
+  const resetTrace = () => {
+    traceBox?.remove();
+    traceBox = null;
+    toolChips.clear();
+  };
   try {
     const response = await fetch(`${API_BASE}/api/chat`, {
       method: 'POST',
@@ -651,7 +853,50 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
             continue;
           }
           if (event.type === 'user') {
-            userMessage = event.message ?? null;
+            if (event.steering && event.message) {
+              const pending = state.steering.shift();
+              if (pending) {
+                pending.bubble.classList.remove('steering');
+                pending.bubble.querySelector('.steering-tag')?.remove();
+                pending.bubble.dataset.messageId = String(event.message.id);
+                decorateBubble(pending.bubble, {
+                  role: 'user',
+                  messageId: event.message.id,
+                  text: event.message.content,
+                  time: event.message.created_at,
+                  isLast: false,
+                });
+              } else {
+                const bubble = addBubble('user', event.message.content, {
+                  time: event.message.created_at,
+                  messageId: event.message.id,
+                });
+                decorateBubble(bubble, {
+                  role: 'user',
+                  messageId: event.message.id,
+                  text: event.message.content,
+                  time: event.message.created_at,
+                  isLast: false,
+                });
+              }
+              keepAtBottom();
+            } else {
+              userMessage = event.message ?? null;
+            }
+          } else if (event.type === 'commentary') {
+            const note = document.createElement('div');
+            note.className = 'trace-note';
+            note.textContent = event.text;
+            ensureTrace().append(note);
+            scrollToBottom();
+          } else if (event.type === 'answer_reset') {
+            finalText = '';
+            if (!typing.isConnected) {
+              assistantBody.innerHTML = '';
+              assistantBody.append(typing);
+            }
+            firstDelta = false;
+            setThinking(true);
           } else if (event.type === 'delta') {
             if (!firstDelta) {
               firstDelta = true;
@@ -663,23 +908,32 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
             scrollToBottom();
           } else if (event.type === 'reset') {
             finalText = '';
+            resetTrace();
+            if (!typing.isConnected) {
+              assistantBody.innerHTML = '';
+              assistantBody.append(typing);
+            }
             firstDelta = false;
-            toolChip = null;
-            for (const chip of assistant.querySelectorAll('.tool-chip')) chip.remove();
-            assistantBody.textContent = '';
-            assistantBody.append(typing);
             setThinking(true);
           } else if (event.type === 'tool') {
-            if (!toolChip || event.status === 'start') {
-              toolChip = document.createElement('div');
-              toolChip.className = 'tool-chip';
-              toolChip.textContent = `🔧 ${event.name}`;
-              assistant.prepend(toolChip);
+            const key = event.id || `${event.name}:${toolChips.size}`;
+            let chip = toolChips.get(key);
+            if (!chip) {
+              chip = document.createElement('div');
+              chip.className = 'trace-tool';
+              ensureTrace().append(chip);
+              toolChips.set(key, chip);
             }
             if (event.status === 'done') {
-              toolChip.classList.add('done');
-              toolChip.textContent = `${event.ok ? '✓' : '✕'} ${event.name}`;
+              chip.classList.add('done');
+              if (!event.ok) chip.classList.add('fail');
+              chip.textContent = `${event.ok ? '✓' : '✕'} ${event.name}`;
+            } else {
+              chip.textContent = `🔧 ${event.name}`;
             }
+            scrollToBottom();
+          } else if (event.type === 'steering_late') {
+            lateSteering = Array.isArray(event.messages) ? event.messages : [];
           } else if (event.type === 'done') {
             doneMessage = event.message ?? null;
             finalText = event.message?.content ?? finalText;
@@ -723,6 +977,13 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
     typing.remove();
     setThinking(false);
     if (error?.name === 'AbortError') {
+      const pending = state.steering.splice(0);
+      const restored = pending.map((entry) => entry.text).filter(Boolean);
+      for (const entry of pending) entry.bubble.remove();
+      if (restored.length) {
+        els.input.value = [...restored, els.input.value].filter(Boolean).join('\n');
+        autoResize();
+      }
       stopPlayback();
       await loadSession(state.sessionId).catch(() => {});
       await refreshSessions().catch(() => {});
@@ -732,11 +993,20 @@ async function runChat({ text, regenerate = false, attachments = [], userBubble 
       setTimeout(() => bubble.remove(), 8000);
     }
   } finally {
+    for (const item of lateSteering) {
+      const index = state.steering.findIndex((entry) => entry.text === item);
+      if (index >= 0) {
+        const [entry] = state.steering.splice(index, 1);
+        entry.bubble.remove();
+      }
+      state.followUps.push(item);
+    }
     setThinking(false);
     els.stop.hidden = true;
     state.chatController = null;
     setBusy(false);
     els.input.focus();
+    scheduleFollowUps();
   }
 }
 
@@ -956,8 +1226,10 @@ async function refreshSessions() {
 async function loadSession(id) {
   state.sessionId = id;
   localStorage.setItem('capri.session', id);
-  const { messages } = await (await api(`/api/sessions/${encodeURIComponent(id)}`)).json();
-  renderHistory(messages);
+  const data = await (await api(`/api/sessions/${encodeURIComponent(id)}`)).json();
+  if (Array.isArray(data.entries) && data.entries.length)
+    renderEntryHistory(data.entries, data.messages ?? []);
+  else renderHistory(data.messages ?? []);
 }
 
 // ---- memory ----

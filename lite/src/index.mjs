@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { loadConfig, publicConfig } from './config.mjs';
 import { Store } from './store/db.mjs';
 import { AgentCore } from './agent/core.mjs';
+import { loadExtensions } from './extensions.mjs';
 import { MemoryService } from './memory.mjs';
 import { createApp } from './server/http.mjs';
 
@@ -63,7 +64,8 @@ async function main() {
     6 * 60 * 60 * 1000,
   );
   curateTimer.unref?.();
-  const agent = new AgentCore({ config, store, memory });
+  const extensions = await loadExtensions();
+  const agent = new AgentCore({ config, store, memory, extensions });
   const token = process.env.CAPRI_LITE_TOKEN || randomBytes(32).toString('hex');
   const server = createApp({ config, store, agent, token });
 
@@ -75,6 +77,9 @@ async function main() {
     console.log(`  STT  ${config.stt.baseUrl}`);
     console.log(`  TTS  ${config.tts.baseUrl} (voice: ${config.tts.voice})`);
     console.log(`  data ${config.dataDir}`);
+    if (extensions.names.length) console.log(`  extensions ${extensions.names.join(', ')}`);
+    for (const failure of extensions.errors)
+      console.warn(`  extension error (${failure.file}): ${failure.error}`);
   });
 
   let stopping = false;

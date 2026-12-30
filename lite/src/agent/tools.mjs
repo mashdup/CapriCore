@@ -12,6 +12,7 @@ import {
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { captureScreen } from '../screen.mjs';
+import { createSkillRegistry } from '../skills.mjs';
 import {
   browsePage,
   browseScreenshot,
@@ -252,7 +253,14 @@ function parseInstantAnswer(json, limit = 5) {
   return results;
 }
 
-async function searchWeb(query, maxResults = 5, fetchImpl = fetch) {
+const defaultSkillRegistry = createSkillRegistry();
+
+function timeoutSignal(ms, signal) {
+  const timeout = AbortSignal.timeout(ms);
+  return signal ? AbortSignal.any([timeout, signal]) : timeout;
+}
+
+async function searchWeb(query, maxResults = 5, fetchImpl = fetch, signal) {
   const q = String(query ?? '')
     .trim()
     .slice(0, 300);
@@ -266,7 +274,7 @@ async function searchWeb(query, maxResults = 5, fetchImpl = fetch) {
       `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`,
       {
         headers: { 'user-agent': userAgent, accept: 'text/html' },
-        signal: AbortSignal.timeout(12000),
+        signal: timeoutSignal(12000, signal),
       },
     );
     if (response.ok) results = parseDuckDuckGoHtml(await response.text(), limit);
@@ -279,7 +287,7 @@ async function searchWeb(query, maxResults = 5, fetchImpl = fetch) {
         `https://api.duckduckgo.com/?q=${encodeURIComponent(q)}&format=json&no_html=1&skip_disambig=1`,
         {
           headers: { 'user-agent': userAgent, accept: 'application/json' },
-          signal: AbortSignal.timeout(12000),
+          signal: timeoutSignal(12000, signal),
         },
       );
       if (response.ok) results = parseInstantAnswer(await response.json(), limit);
@@ -326,14 +334,28 @@ export function resolveScopedPath(config, requested) {
   return target;
 }
 
-function runShell(command, config, dataDir) {
+function runShell(command, config, dataDir, signal) {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ error: 'Aborted by owner.' });
+      return;
+    }
     const timeout = Math.min(60000, Math.max(1000, Number(config.timeoutMs) || 15000));
     const cwd = config.cwd && existsSync(config.cwd) ? config.cwd : dataDir || process.cwd();
     const child = spawn(command, { shell: true, cwd, windowsHide: true, env: process.env });
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      try {
+        child.kill();
+      } catch {
+        // Ignore.
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     const append = (text, chunk) => (text.length >= 8000 ? text : (text + chunk).slice(0, 8000));
     child.stdout?.on('data', (chunk) => {
       stdout = append(stdout, chunk.toString());
@@ -351,10 +373,23 @@ function runShell(command, config, dataDir) {
     }, timeout);
     child.once('error', (error) => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve({ error: String(error.message ?? error) });
     });
     child.once('close', (code) => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (aborted) {
+        resolve({
+          exitCode: code,
+          stdout,
+          stderr,
+          timedOut,
+          aborted: true,
+          error: 'Aborted by owner.',
+        });
+        return;
+      }
       resolve({ exitCode: code, stdout, stderr, timedOut });
     });
   });
@@ -468,6 +503,7 @@ export const TOOLS = {
     parameters: { type: 'object', additionalProperties: false, properties: {} },
     async execute(_args, ctx) {
       const capture = ctx?.captureScreen ?? captureScreen;
+      ctx?.signal?.throwIfAborted?.();
       const shot = await capture();
       return {
         imageDataUrl: shot.dataUrl,
@@ -513,8 +549,8 @@ export const TOOLS = {
       },
       required: ['query'],
     },
-    async execute({ query, maxResults }) {
-      return searchWeb(query, maxResults, fetch);
+    async execute({ query, maxResults }, ctx = {}) {
+      return searchWeb(query, maxResults, fetch, ctx.signal);
     },
   },
   http_get: {
@@ -532,13 +568,13 @@ export const TOOLS = {
       },
       required: ['url'],
     },
-    async execute({ url }) {
+    async execute({ url }, ctx = {}) {
       const parsed = new URL(url);
       if (!['http:', 'https:'].includes(parsed.protocol))
         throw new Error('Only http and https URLs are allowed.');
       const response = await fetch(parsed, {
         redirect: 'follow',
-        signal: AbortSignal.timeout(10000),
+        signal: timeoutSignal(10000, ctx.signal),
         headers: { 'user-agent': 'CapriLite/0.1' },
       });
       const contentType = response.headers.get('content-type') ?? '';
@@ -566,8 +602,8 @@ export const TOOLS = {
       },
       required: ['url'],
     },
-    async execute(args, { config }) {
-      return browsePage(config, args);
+    async execute(args, { config, signal }) {
+      return browsePage(config, args, { signal });
     },
   },
   browse_screenshot: {
@@ -592,8 +628,8 @@ export const TOOLS = {
       },
       required: ['url'],
     },
-    async execute(args, { config }) {
-      return browseScreenshot(config, args);
+    async execute(args, { config, signal }) {
+      return browseScreenshot(config, args, { signal });
     },
   },
   browse_extract: {
@@ -620,8 +656,8 @@ export const TOOLS = {
       },
       required: ['url', 'spec'],
     },
-    async execute(args, { config }) {
-      return browseExtract(config, args);
+    async execute(args, { config, signal }) {
+      return browseExtract(config, args, { signal });
     },
   },
   browse_eval: {
@@ -649,8 +685,8 @@ export const TOOLS = {
       },
       required: ['url', 'script'],
     },
-    async execute(args, { config }) {
-      return browseEval(config, args);
+    async execute(args, { config, signal }) {
+      return browseEval(config, args, { signal });
     },
   },
   file_list: {
@@ -777,7 +813,7 @@ export const TOOLS = {
       },
       required: ['command'],
     },
-    async execute({ command, timeoutMs }, { config }) {
+    async execute({ command, timeoutMs }, { config, signal }) {
       const shell = config?.shell ?? {};
       const cmd = String(command ?? '').trim();
       if (!cmd || cmd.length > 2000) throw new Error('Command is empty or too long.');
@@ -788,14 +824,105 @@ export const TOOLS = {
         throw new Error(`Command not allowed. Allowed prefixes: ${allowed.join(', ')}`);
       }
       const effectiveTimeout = timeoutMs ?? shell.timeoutMs;
-      return runShell(cmd, { ...shell, timeoutMs: effectiveTimeout }, config.dataDir);
+      return runShell(cmd, { ...shell, timeoutMs: effectiveTimeout }, config.dataDir, signal);
+    },
+  },
+  edit: {
+    description:
+      'Edit a text file inside an allowed folder by replacing an exact string. oldText must match exactly once unless replaceAll is true. Prefer this over file_write for small changes.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        path: {
+          type: 'string',
+          description: 'File path (absolute or relative to the first allowed folder).',
+          minLength: 1,
+          maxLength: 1024,
+        },
+        oldText: {
+          type: 'string',
+          description: 'Exact text to replace (must be unique in the file unless replaceAll).',
+          minLength: 1,
+          maxLength: 20000,
+        },
+        newText: {
+          type: 'string',
+          description: 'Replacement text (may be empty to delete the match).',
+          maxLength: 20000,
+        },
+        replaceAll: {
+          type: 'boolean',
+          description: 'Replace every occurrence instead of requiring a unique match.',
+        },
+      },
+      required: ['path', 'oldText', 'newText'],
+    },
+    async execute({ path: file, oldText, newText, replaceAll }, { config, signal }) {
+      signal?.throwIfAborted?.();
+      const find = String(oldText ?? '');
+      const replace = String(newText ?? '');
+      if (!find) throw new Error('oldText is required.');
+      if (find === replace) throw new Error('oldText and newText are identical.');
+      if (find.length > 20000 || replace.length > 20000)
+        throw new Error('Edit text is too large (max 20 KB each).');
+      const target = resolveScopedPath(config, file);
+      const stat = statSync(target);
+      if (!stat.isFile()) throw new Error('Not a file.');
+      const text = readFileSync(target, 'utf8');
+      if (text.includes('\u0000')) throw new Error('Binary files are not supported.');
+      const parts = text.split(find);
+      const matches = parts.length - 1;
+      if (matches === 0) throw new Error('oldText was not found in the file.');
+      if (matches > 1 && !replaceAll)
+        throw new Error(
+          `oldText matches ${matches} times; include more context to make it unique or set replaceAll.`,
+        );
+      const updated = replaceAll ? parts.join(replace) : parts.join(replace);
+      writeFileSync(target, updated, 'utf8');
+      return { path: target, replaced: matches, bytes: Buffer.byteLength(updated) };
+    },
+  },
+  load_skill: {
+    description:
+      'Load the full instructions of an available skill by name (skills are listed in your system prompt). Use before starting a specialized workflow like browser research, form filling, or a coding task.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Skill name from the SKILLS section.',
+          minLength: 1,
+          maxLength: 64,
+        },
+      },
+      required: ['name'],
+    },
+    async execute({ name }, ctx = {}) {
+      const registry = ctx.skills ?? defaultSkillRegistry;
+      const skill = registry.read(name);
+      if (!skill)
+        throw new Error(
+          `Unknown skill: ${name}. Available: ${
+            registry
+              .list()
+              .map((item) => item.name)
+              .join(', ') || '(none)'
+          }`,
+        );
+      return {
+        name: skill.name,
+        description: skill.description,
+        instructions: skill.instructions,
+      };
     },
   },
 };
 
 export function isToolAvailable(name, config) {
   if (!Object.hasOwn(TOOLS, name)) return false;
-  if (name.startsWith('file_'))
+  if (name.startsWith('file_') || name === 'edit')
     return Array.isArray(config?.files?.allowedDirs) && config.files.allowedDirs.length > 0;
   if (name === 'browse' || name.startsWith('browse_')) return isBrowserAvailable(config);
   return true;
